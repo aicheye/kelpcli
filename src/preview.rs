@@ -106,8 +106,7 @@ pub fn load(path: &Path, kind: Kind, w: u32, h: u32, size: u64) -> Loaded {
         Kind::Pdf => {
             // first page as an image, and the page count under it
             let pages = run("pdfinfo", &[&p])
-                .map(|b| String::from_utf8_lossy(&b).lines().find_map(|l| l.strip_prefix("Pages:").map(|n| n.trim().to_string())))
-                .flatten();
+                .and_then(|b| String::from_utf8_lossy(&b).lines().find_map(|l| l.strip_prefix("Pages:").map(|n| n.trim().to_string())));
             match image(run("pdftoppm", &["-f", "1", "-l", "1", "-singlefile", "-png", "-scale-to", &px, &p])) {
                 Some(i) => Loaded::Image(i, Some(format!("Page 1{}, {size_text}", pages.map_or(String::new(), |n| format!(" of {n}"))))),
                 None => match run("pdftotext", &["-l", "3", &p, "-"]) {

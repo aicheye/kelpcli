@@ -2,7 +2,7 @@
 use crate::actions::Act;
 use crate::browse::{self, Preview};
 use crate::picker::{item, Item, Picker};
-use crate::{App, InputKind, View};
+use crate::{App, Drag, InputKind, View};
 use anyhow::{bail, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
@@ -70,17 +70,18 @@ pub fn copy_to_clipboard(text: &str) {
 }
 
 impl App {
-    pub fn files_hints(&self) -> String {
-        let mut h = vec!["Open: enter", "Back: esc", "Find: /", "Select: v", "Copy: y", "Cut: x"];
-        if self.browse.clip.is_some() {
-            h.push("Paste: p");
-        }
-        h.extend(["Trash: d", "Undo: u", "Edit: e", "New: a", "Rename: r", "All keys: ?"]);
-        let mut out = h.join(" | ");
+    pub fn files_hints(&self) -> (&'static str, Vec<(&'static str, &'static str)>) {
         if !self.browse.filter.is_empty() {
-            out = format!("Showing \"{}\", clear: esc | {out}", self.browse.filter);
+            return ("FILTER", vec![("enter", "open"), ("esc", "clear filter")]);
         }
-        out
+        if !self.browse.marked.is_empty() {
+            return ("SELECT", vec![("y", "copy"), ("x", "cut"), ("d", "trash"), ("esc", "clear")]);
+        }
+        let mut h = vec![("enter", "open"), ("e", "edit"), ("a", "new"), ("/", "filter")];
+        if self.browse.clip.is_some() {
+            h.insert(0, ("p", "paste"));
+        }
+        ("FILES", h)
     }
 
     pub fn files_key(&mut self, k: KeyEvent) -> Result<()> {
@@ -137,7 +138,20 @@ impl App {
         let b = &self.browse;
         let inside = |r: ratatui::layout::Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         let (list, parent, preview) = (b.list_area, b.parent_area, b.preview_area);
+        // borders move only in the three-column layout of wide windows
+        let wide = parent.width > 0 && preview.width > 0;
+        let border = [parent.x + parent.width, preview.x.saturating_sub(1)].iter().position(|&x| wide && x == m.column);
         match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if border.is_some() => self.drag = Drag::Files(border.unwrap_or(0)),
+            MouseEventKind::Drag(MouseButton::Left) if matches!(self.drag, Drag::Files(_)) => {
+                let Drag::Files(i) = self.drag else { return Ok(()) };
+                let area = parent.width + list.width + preview.width + 2;
+                let at = (m.column.saturating_sub(parent.x) as u32 * 1000 / area.max(1) as u32) as u16;
+                let b = &mut self.browse.borders;
+                // each column keeps at least a twentieth of the width
+                b[i] = if i == 0 { at.clamp(0, b[1] - 50) } else { at.clamp(b[0] + 50, 950) };
+            }
+            MouseEventKind::Up(_) => self.drag = Drag::None,
             MouseEventKind::ScrollDown if inside(preview) => self.browse.preview_scroll += 3,
             MouseEventKind::ScrollUp if inside(preview) => self.browse.preview_scroll = self.browse.preview_scroll.saturating_sub(3),
             MouseEventKind::ScrollDown => self.browse.move_sel(3),
@@ -321,6 +335,15 @@ impl App {
         Ok(())
     }
 
+    /// Where a new file goes: beside the file being edited, else in the
+    /// folder open in Files.
+    pub fn create_dir(&self) -> PathBuf {
+        match (&self.view, &self.editor) {
+            (View::Edit, Some(e)) => e.path.parent().map_or(self.browse.cwd.clone(), PathBuf::from),
+            _ => self.browse.cwd.clone(),
+        }
+    }
+
     pub fn open_system(&mut self, path: &std::path::Path) -> Result<()> {
         std::process::Command::new("xdg-open")
             .arg(path)
@@ -342,12 +365,19 @@ impl App {
         match kind {
             InputKind::Filter => {}
             InputKind::Create => {
-                let p = browse::create(&self.browse.cwd, text)?;
+                let p = browse::create(&self.create_dir(), text)?;
                 self.push_undo(Undo::Created(vec![p.clone()]));
                 self.browse.load();
                 let first = p.strip_prefix(&self.browse.cwd).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
                 if let Some(name) = first {
                     self.browse.select_name(&name);
+                }
+                // a new file opens in the editor, ready to type
+                if p.is_file() {
+                    self.run_act(Act::EditFile(p, 1), false)?;
+                    if let Some(e) = self.editor.as_mut().filter(|e| e.ta.lines() == [""]) {
+                        e.insert = true;
+                    }
                 }
             }
             InputKind::Rename => {

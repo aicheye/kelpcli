@@ -1,4 +1,4 @@
-//! The design rules every cuvie screen uses: the terminal's own background,
+//! The design rules every kelp screen uses: the terminal's own background,
 //! palette 8 grey for chrome, palette 236 behind the selection, the text
 //! colour in bold for focus, and colour only for meaning.
 use ratatui::style::{Color, Modifier, Style};
