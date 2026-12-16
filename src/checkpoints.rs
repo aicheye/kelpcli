@@ -66,13 +66,56 @@ pub fn create(dir: &Path, message: &str) -> Result<String> {
     let first: String = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("checkpoint").chars().take(200).collect();
     // unsigned: signing can prompt for a key or fail, and these commits stay local
     let mut args = vec!["commit-tree", "--no-gpg-sign", tree.as_str(), "-m", first.as_str()];
-    let prev = git(dir, None, &["rev-parse", "-q", "--verify", REF]).ok();
+    let mut prev = git(dir, None, &["rev-parse", "-q", "--verify", REF]).ok();
+    // the last prompt changed no files: this checkpoint takes its place
+    if prev.is_some() && git(dir, None, &["rev-parse", &format!("{REF}^{{tree}}")]).ok().as_deref() == Some(tree.as_str()) {
+        prev = git(dir, None, &["rev-parse", "-q", "--verify", &format!("{REF}^")]).ok();
+    }
     if let Some(p) = prev.as_deref() {
         args.extend(["-p", p]);
     }
     let c = git(dir, None, &args)?;
     git(dir, None, &["update-ref", REF, &c])?;
+    if git(dir, None, &["rev-list", "--count", REF])?.parse::<usize>().unwrap_or(0) > MAX {
+        return trim(dir);
+    }
     Ok(c)
+}
+
+/// Checkpoints kept, and the count at which older ones are dropped.
+#[cfg(not(test))]
+const KEEP: usize = 200;
+#[cfg(not(test))]
+const MAX: usize = 300;
+// smaller in tests, which create MAX checkpoints
+#[cfg(test)]
+const KEEP: usize = 20;
+#[cfg(test)]
+const MAX: usize = 30;
+
+/// Rebuilds the newest `KEEP` checkpoints as a new chain with the same
+/// trees, messages and dates; git gc then removes the older ones.
+/// Returns the newest checkpoint.
+fn trim(dir: &Path) -> Result<String> {
+    let log = git(dir, None, &["log", "--reverse", &format!("-{KEEP}"), "--format=%T%x09%cI%x09%s", REF])?;
+    let mut parent: Option<String> = None;
+    for l in log.lines() {
+        let mut p = l.splitn(3, '\t');
+        let (Some(tree), Some(date), msg) = (p.next(), p.next(), p.next().unwrap_or("")) else { continue };
+        let mut c = Command::new("git");
+        c.arg("-C").arg(dir).args(["commit-tree", "--no-gpg-sign", tree, "-m", msg]);
+        if let Some(p) = &parent {
+            c.args(["-p", p]);
+        }
+        let out = c.env("GIT_COMMITTER_DATE", date).env("GIT_AUTHOR_DATE", date).output()?;
+        if !out.status.success() {
+            bail!("git commit-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        parent = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    let newest = parent.context("no checkpoints to keep")?;
+    git(dir, None, &["update-ref", REF, &newest])?;
+    Ok(newest)
 }
 
 /// Checkpoints, newest first: (commit, prompt, how long ago).
@@ -129,6 +172,10 @@ mod tests {
         super::create(&d, "second").unwrap();
         let l = super::list(&d);
         assert_eq!((l.len(), l[1].1.as_str()), (2, "first prompt"));
+        // no files changed since: the new checkpoint replaces the last one
+        super::create(&d, "third").unwrap();
+        let l = super::list(&d);
+        assert_eq!((l.len(), l[0].1.as_str(), l[1].1.as_str()), (2, "third", "first prompt"));
         super::restore(&d, &c1).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "one\n");
         assert!(!d.join("new.txt").exists());
@@ -144,7 +191,17 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&st.stdout), "?? a.txt\n?? big.bin\n");
         // the restore saved the state before it
         assert_eq!(super::list(&d)[0].1, "Before restoring a checkpoint");
-        assert_eq!(super::list(&d)[1].1, "big");
+        // past MAX checkpoints, only the newest KEEP stay, in order
+        for i in 0..super::MAX {
+            std::fs::write(d.join("a.txt"), format!("{i}\n")).unwrap();
+            super::create(&d, &format!("p{i}")).unwrap();
+        }
+        let l = super::list(&d);
+        let last = super::MAX - 1;
+        assert!((super::KEEP..=super::MAX).contains(&l.len()), "{} kept", l.len());
+        for (i, c) in l.iter().enumerate() {
+            assert_eq!(c.1, format!("p{}", last - i));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

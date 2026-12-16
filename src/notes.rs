@@ -144,17 +144,23 @@ impl Store {
     }
 
     /// Moves notes on the new side to where their line is now, after edits
-    /// above it, and saves when any moved. Returns whether any did.
+    /// above it, and saves when any changed. Returns whether any did.
     pub fn follow_lines(&mut self) -> Result<bool> {
         let mut files: std::collections::HashMap<String, Option<String>> = Default::default();
         let mut moved = false;
         for n in &mut self.notes {
-            if n.side != "new" || n.anchor.is_empty() {
+            if n.side != "new" {
                 continue;
             }
             let text = files.entry(n.file.clone()).or_insert_with(|| std::fs::read_to_string(self.root.join(&n.file)).ok());
             let Some(text) = text else { continue };
             let lines: Vec<&str> = text.lines().collect();
+            // a note from before notes kept their line's text: start following from here
+            if n.anchor.is_empty() {
+                n.anchor = around(&lines, n.line);
+                moved = true;
+                continue;
+            }
             if let Some(l) = find_line(&lines, n.line, &n.anchor)
                 && l != n.line {
                     n.line = l;
