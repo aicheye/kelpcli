@@ -86,6 +86,8 @@ pub struct App {
     diff: Diff,
     hl: syntax::Highlighter,
     store: notes::Store,
+    /// the selection last written for the agent hooks, so it is written once per change
+    shared: Option<ide::Selection>,
     state: git::RepoState,
     /// recent commits for the git pane: (hash, subject)
     recent: Vec<(String, String)>,
@@ -326,8 +328,42 @@ impl App {
         }
     }
 
+    /// Lines picked on purpose: a selection in the editor, or lines
+    /// selected with v in a diff. The cursor alone does not count.
+    fn real_selection(&self) -> Option<ide::Selection> {
+        let picked = match self.view {
+            View::Edit => self.editor.as_ref().is_some_and(|e| e.ta.selection_range().is_some()),
+            View::Changes => self.diff.anchor.is_some(),
+            _ => false,
+        };
+        self.ide_selection().filter(|s| picked && !s.text.is_empty())
+    }
+
+    /// Writes the selection to <git dir>/kelp/selection.json, where `kelp
+    /// hook prompt` reads it for any agent; with none, removes the file.
+    fn share_selection(&mut self, sel: Option<ide::Selection>) {
+        if sel == self.shared || self.store.path.as_os_str().is_empty() {
+            return;
+        }
+        let file = self.store.path.with_file_name("selection.json");
+        match &sel {
+            Some(s) => {
+                // the time makes picking the same lines again a new selection
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let v = serde_json::json!({ "path": s.path, "start": s.start.0 + 1, "end": s.end.0 + 1, "text": s.text, "at": at });
+                let _ = std::fs::create_dir_all(file.parent().unwrap());
+                let _ = std::fs::write(&file, v.to_string());
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        self.shared = sel;
+    }
+
     /// Sends the selection to Claude Code and runs what it asked for.
     fn ide_sync(&mut self) {
+        self.share_selection(self.real_selection());
         let sel = self.ide_selection();
         let open = self.editor.as_ref().map(|e| (e.path.to_string_lossy().into_owned(), e.dirty()));
         let Some(ide) = self.ide.as_mut() else { return };
@@ -1354,7 +1390,8 @@ Keys (press ? in kelp for all of them):
   esc backs out one level; 1 2 3 switch tabs; q quits
   in the editor, i starts typing and esc stops; :w saves, :q closes
 
-Claude Code: run /ide in Claude Code and pick kelp, and Claude sees what is selected.
+Agents: after kelp setup, lines you select (v, or in the editor) go with your next prompt,
+once per selection. In Claude Code, /ide and picking kelp also works.
 ";
 
 fn main() -> Result<()> {
@@ -1468,6 +1505,7 @@ fn main() -> Result<()> {
         diff_drag: false,
         cursor_bar: true,
         quit: false,
+        shared: None,
     };
     settings::load(&mut app);
     let loaded = app.reload();
@@ -1488,6 +1526,8 @@ fn main() -> Result<()> {
         }
     let res = loaded.and_then(|_| run(&mut term, &mut app));
     settings::save(&app);
+    // a closed window has nothing selected
+    app.share_selection(None);
     crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste, crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
     ratatui::restore();
     res

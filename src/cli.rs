@@ -70,6 +70,43 @@ fn state_file(session: &str) -> PathBuf {
     base.join("kelp").join(session)
 }
 
+/// Most selected lines passed to the agent, so a large selection does not fill its context.
+const MAX_SELECTED_LINES: usize = 200;
+
+/// The lines selected in a kelp window, for the prompt, when they changed
+/// since this session last saw them; None otherwise.
+fn selection_context(gd: &Path, cwd: &Path, sid: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(gd.join("kelp/selection.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    // seen once per session: the same selection is not sent with every prompt
+    let seen_file = state_file(sid).with_extension("selection");
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        raw.hash(&mut h);
+        format!("{:x}", h.finish())
+    };
+    if std::fs::read_to_string(&seen_file).is_ok_and(|s| s == hash) {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(seen_file.parent()?);
+    let _ = std::fs::write(&seen_file, &hash);
+    let path = v["path"].as_str()?;
+    let top = std::process::Command::new("git").arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let rel = Path::new(path).strip_prefix(&root).map_or(path.to_string(), |p| p.display().to_string());
+    let (start, end) = (v["start"].as_u64()?, v["end"].as_u64()?);
+    let lines: Vec<&str> = v["text"].as_str()?.lines().collect();
+    let shown = lines.len().min(MAX_SELECTED_LINES);
+    let mut out = format!("The user has {rel}:{start}-{end} selected in kelp; \"this\" or \"here\" in the request may mean these lines:\n```\n");
+    out += &lines[..shown].join("\n");
+    out += "\n```";
+    if shown < lines.len() {
+        out += &format!("\n({} more lines not shown; read the file for them)", lines.len() - shown);
+    }
+    Some(out)
+}
+
 /// Agent hook. `prompt` saves a checkpoint and prints user notes this session has not seen;
 /// `stop` blocks the stop once per seen note that still has no reply.
 pub fn hook(mode: &str) -> Result<()> {
@@ -85,6 +122,10 @@ pub fn hook(mode: &str) -> Result<()> {
             eprintln!("kelp checkpoint: {e:#}");
         }
     }
+    if mode == "prompt"
+        && let Some(text) = selection_context(&gd, Path::new(cwd), sid) {
+            println!("{text}");
+        }
     if !gd.join("kelp/notes.json").exists() {
         return Ok(());
     }
