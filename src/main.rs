@@ -1,5 +1,7 @@
 mod actions;
 mod browse;
+mod checkpoints;
+mod setup;
 mod changes;
 mod cli;
 mod diff;
@@ -11,6 +13,7 @@ mod jobs;
 mod notes;
 mod picker;
 mod preview;
+mod settings;
 mod style;
 mod syntax;
 
@@ -45,11 +48,24 @@ pub enum Focus {
     Diff,
 }
 
+/// A pane border being dragged with the mouse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    None,
+    Sidebar,
+    DiffSplit,
+    /// the Files tab border with this index: 0 left of the list, 1 right of it
+    Files(usize),
+}
+
 pub struct App {
     view: View,
     /// the tab to go back to when the editor is left with esc
     edit_from: View,
     editor: Option<edit::Editor>,
+    /// started as `kelp <file>`: only the editor shows, and closing the
+    /// file quits. Switching to Files or Changes (1, 2) ends it.
+    solo: bool,
     find_text: String,
     undo: Vec<files::Undo>,
     git_undos: Vec<actions::GitUndo>,
@@ -77,8 +93,11 @@ pub struct App {
     git_sel: usize,
     git_scroll: usize,
     sidebar: bool,
+    /// the git pane's width, in thousandths of the window
     sidebar_w: u16,
-    dragging: bool,
+    /// where the diff's old/new columns meet, in thousandths of its width
+    diff_split: u16,
+    drag: Drag,
     // areas from the last draw, for the mouse
     files_area: Rect,
     git_list: Rect,
@@ -95,6 +114,8 @@ pub struct App {
     picker: Option<Picker>,
     /// the diff to go back to when a previewing list is closed with esc
     picker_from: Option<Vec<String>>,
+    /// names for diffs that have no name in git, such as a checkpoint's
+    labels: std::collections::HashMap<Vec<String>, String>,
     /// a command to run in the terminal, outside the window
     pending: Option<Vec<String>>,
     /// a running git command and the word for its success message
@@ -114,7 +135,11 @@ pub struct App {
 
 pub enum InputKind {
     Note { anchor: Option<(String, &'static str, u32)>, reply_to: Option<String> },
-    NewBranch,
+    /// `from`: the commit or branch it starts at; None is HEAD
+    NewBranch { from: Option<String> },
+    RenameBranch(String),
+    /// a new branch in a new worktree
+    NewWorktree,
     /// `all`: nothing is staged, so the commit takes every change
     Commit { all: bool },
     Amend,
@@ -150,10 +175,12 @@ impl App {
             .lines()
             .filter_map(|l| l.split_once('\t').map(|(h, s)| (h.to_string(), s.to_string())))
             .collect();
-        let mut d = Diff::new(git::load(&self.args)?, &self.hl, style::Tints::detect_cached());
+        let mut d = Diff::new(git::load(&self.args)?, style::Tints::detect_cached());
         if d.mode != mode {
             d.toggle_mode();
         }
+        // files changed: notes move with the lines they are on
+        let _ = self.store.follow_lines();
         d.notes = self.store.notes.clone();
         d.keep_folds(folded);
         d.cursor = cursor;
@@ -222,7 +249,7 @@ impl App {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         let Some(root) = root else {
             self.in_git = false;
-            self.diff = Diff::new(vec![], &self.hl, style::Tints::detect_cached());
+            self.diff = Diff::new(vec![], style::Tints::detect_cached());
             self.state = git::RepoState::default();
             return Ok(());
         };
@@ -268,10 +295,10 @@ impl App {
                 let lines = e.ta.lines();
                 let byte = |r: usize, ch: usize| lines[r].char_indices().nth(ch).map_or(lines[r].len(), |(i, _)| i);
                 let mut text = String::new();
-                for r in start.0..=end.0 {
+                for (r, l) in lines.iter().enumerate().take(end.0 + 1).skip(start.0) {
                     let a = if r == start.0 { byte(r, start.1) } else { 0 };
-                    let b = if r == end.0 { byte(r, end.1) } else { lines[r].len() };
-                    text.push_str(&lines[r][a..b.max(a)]);
+                    let b = if r == end.0 { byte(r, end.1) } else { l.len() };
+                    text.push_str(&l[a..b.max(a)]);
                     if r != end.0 {
                         text.push('\n');
                     }
@@ -354,8 +381,8 @@ impl App {
         if self.store.refresh()? {
             self.diff.set_notes(self.store.notes.clone());
         }
-        if let Some((job, done)) = &self.job {
-            if let Some(res) = job.done() {
+        if let Some((job, done)) = &self.job
+            && let Some(res) = job.done() {
                 let done = done.clone();
                 self.job = None;
                 match res {
@@ -365,7 +392,6 @@ impl App {
                 self.reload()?;
                 self.browse.load();
             }
-        }
         if self.editor.as_mut().is_some_and(|e| e.reload_if_changed()) {
             let name = self.editor.as_ref().unwrap().name();
             self.toast(format!("{name} changed on disk; loaded it again"), false);
@@ -473,7 +499,13 @@ impl App {
                 "q!" => self.act(Act::DiscardThen(Box::new(Act::Nothing))),
                 "qa" | "qa!" | "wqa" => self.act(Act::Quit),
                 "" => Ok(()),
-                other => anyhow::bail!("Unknown command :{other}. Try :w, :q, :wq, :q! or a line number"),
+                // :e <path> opens or creates a file beside the one open
+                e if e.starts_with("e ") => {
+                    let name = e[2..].trim();
+                    let p = self.create_dir().join(name);
+                    if p.exists() { self.act(Act::EditFile(p, 1)) } else { self.files_submit(&InputKind::Create, name) }
+                }
+                other => anyhow::bail!("Unknown command :{other}. Try :w, :q, :wq, :q!, :e <file> or a line number"),
             };
         }
         if matches!(inp.kind, InputKind::Filter | InputKind::Create | InputKind::Rename | InputKind::GoTo) {
@@ -488,13 +520,25 @@ impl App {
             }
             InputKind::Note { anchor: Some((file, side, line)), .. } => {
                 let author = "user".into();
-                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None };
+                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![] };
                 self.store.add(n)?;
             }
-            InputKind::NewBranch => {
-                git::run(&["switch", "-c", text])?;
+            InputKind::NewBranch { from } => {
+                let mut args = vec!["switch", "-c", text];
+                args.extend(from.as_deref());
+                git::run(&args)?;
                 self.toast(format!("Created and switched to {text}"), false);
                 return self.reload();
+            }
+            InputKind::RenameBranch(old) => {
+                git::run(&["branch", "-m", &old, text])?;
+                self.toast(format!("Renamed {old} to {text}"), false);
+                return self.reload();
+            }
+            InputKind::NewWorktree => {
+                let path = actions::worktree_path(text)?;
+                git::run(&["worktree", "add", "-b", text, &path])?;
+                return self.act(Act::OpenWorktree(path));
             }
             InputKind::Commit { all } => {
                 if all {
@@ -518,11 +562,10 @@ impl App {
         let byte = |t: &str, p: usize| t.char_indices().nth(p).map_or(t.len(), |(i, _)| i);
         match k.code {
             KeyCode::Esc => {
-                if matches!(inp.kind, InputKind::Find) {
-                    if let Some(e) = self.editor.as_mut() {
+                if matches!(inp.kind, InputKind::Find)
+                    && let Some(e) = self.editor.as_mut() {
                         e.find("", false);
                     }
-                }
                 if matches!(inp.kind, InputKind::Filter) {
                     self.browse.filter.clear();
                     self.browse.apply_filter();
@@ -609,16 +652,24 @@ impl App {
                 format!("Note on {file}:{line}{old}")
             }
             InputKind::Note { .. } => String::new(),
-            InputKind::NewBranch => "New branch".into(),
+            InputKind::NewBranch { from: None } => format!("New branch from {}", self.state.branch),
+            InputKind::NewBranch { from: Some(f) } => format!("New branch from {}", f.chars().take(12).collect::<String>()),
+            InputKind::RenameBranch(old) => format!("Rename {old}"),
+            InputKind::NewWorktree => "New branch in a new worktree".into(),
             InputKind::Commit { all: false } => format!("Commit {}", plural(self.state.staged, "staged file")),
             InputKind::Commit { all: true } => format!("Nothing staged: commit all {}", plural(self.state.changed, "change")),
             InputKind::Amend => "Amend last commit".into(),
             InputKind::Filter => "Filter".into(),
-            InputKind::Create => "New file, or folder ending in /".into(),
+            InputKind::Create => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let dir = self.create_dir().display().to_string();
+                let dir = match dir.strip_prefix(&home) { Some(r) if !home.is_empty() => format!("~{r}"), _ => dir };
+                format!("New file in {dir}/ (end with / for a folder)")
+            }
             InputKind::Rename => "Rename".into(),
             InputKind::GoTo => "Go to folder".into(),
             InputKind::Find => "Find".into(),
-            InputKind::GoLine => "Command: line number, w, q, wq, q!".into(),
+            InputKind::GoLine => "Command: line number, w, q, wq, q!, e <file>".into(),
         }
     }
 
@@ -670,14 +721,19 @@ impl App {
         let mut x = r.x;
         self.tabs.clear();
         let mut tabs = vec![(Some(View::Files), " 1 Files ".to_string()), (Some(View::Changes), " 2 Changes ".to_string())];
-        if let Some(e) = &self.editor {
+        if self.solo {
+            tabs.clear();
+            if let Some(e) = &self.editor {
+                tabs.push((Some(View::Edit), format!(" {}{} ", e.name(), if e.dirty() { " ●" } else { "" })));
+            }
+        } else if let Some(e) = &self.editor {
             // a dot marks unsaved changes, as in desktop editors
-            tabs.push((Some(View::Edit), format!(" 3 {}{} ", e.name(), if e.dirty() { " ●" } else { "" })));
-            // a ✕ after the tab closes the file, as browser tabs do
+            tabs.push((Some(View::Edit), format!(" 3 {}{}", e.name(), if e.dirty() { " ●" } else { "" })));
+            // a ✕ at the end of the tab closes the file, as browser tabs do
             tabs.push((None, " ✕ ".to_string()));
         }
         for (v, name) in tabs {
-            let st = if v == Some(self.view) { style::selected() } else { style::chrome() };
+            let st = if v == Some(self.view) || (v.is_none() && self.view == View::Edit) { style::selected() } else { style::chrome() };
             let w = name.chars().count() as u16;
             let tr = Rect { x, width: w, height: 1, ..r };
             Line::styled(name, st).render(tr, buf);
@@ -728,7 +784,6 @@ impl App {
             }
         };
         // a connected Claude Code session sees what is selected here
-        let right = if self.ide.as_ref().is_some_and(|i| i.clients() > 0) { format!("{right}  ⧉ Claude") } else { right };
         // the left part gets what the right part leaves, and loses its start
         let rw = right.chars().count() as u16 + 3;
         let room = rest.width.saturating_sub(rw) as usize;
@@ -740,6 +795,54 @@ impl App {
         }
         Line::from(spans).render(Rect { width: room as u16, ..rest }, buf);
         Line::styled(format!("{right} "), style::chrome()).right_aligned().render(rest, buf);
+    }
+
+    /// The bottom line: a mode word, the few keys that matter here, and the
+    /// repository's counts on the right. Every other key is under ?.
+    fn draw_status(&self, r: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let e = self.editor.as_ref();
+        let (mode, mut keys) = match self.view {
+            View::Files => self.files_hints(),
+            View::Changes if !self.in_git => ("CHANGES", vec![("1", "files")]),
+            View::Changes => self.changes_hints(),
+            View::Edit if e.is_some_and(|e| e.insert) => ("INSERT", vec![("esc", "stop typing"), ("ctrl+s", "save")]),
+            View::Edit if e.is_some_and(|e| e.visual) => ("VISUAL", vec![("y", "copy"), ("d", "cut"), ("esc", "stop")]),
+            View::Edit => ("NORMAL", vec![("i", "type"), (":w", "save"), (":q", if self.solo { "quit" } else { "close" }), ("/", "find")]),
+        };
+        keys.push(("?", "all keys"));
+        let bold = Style::new().add_modifier(ratatui::style::Modifier::BOLD);
+        let mut spans = vec![Span::styled(format!(" {mode} "), style::selected().add_modifier(ratatui::style::Modifier::BOLD)), Span::raw(" ")];
+        // the right side: what git would commit, and whether Claude is connected
+        let mut right = vec![];
+        if self.in_git {
+            let st = &self.state;
+            if st.staged + st.changed == 0 {
+                right.push(Span::styled("clean", style::chrome()));
+            } else {
+                right.push(Span::styled(format!("+{} staged", st.staged), Style::new().fg(style::ADD)));
+                right.push(Span::styled(format!("  ~{} changed", st.changed), Style::new().fg(style::MOD)));
+            }
+        }
+        if self.ide.as_ref().is_some_and(|i| i.clients() > 0) {
+            right.push(Span::styled("  ⧉ Claude", style::chrome()));
+        }
+        right.push(Span::raw(" "));
+        let rw: usize = right.iter().map(|s| s.content.chars().count()).sum();
+        let mut used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let room = (r.width as usize).saturating_sub(rw + 1);
+        // keys that do not fit are dropped from the end, but ? always shows
+        let last = keys.len() - 1;
+        for (i, (k, label)) in keys.into_iter().enumerate() {
+            let w = k.chars().count() + label.chars().count() + 3;
+            if used + w > room && i != last {
+                continue;
+            }
+            spans.push(Span::styled(k, bold));
+            spans.push(Span::styled(format!(" {label}   "), style::chrome()));
+            used += w;
+        }
+        Line::from(spans).render(r, buf);
+        Line::from(right).right_aligned().render(r, buf);
     }
 
     /// A short note in the top-right corner, for results and errors.
@@ -789,14 +892,7 @@ impl App {
                 }
             }
         }
-        let hints = match self.view {
-            View::Files => self.files_hints(),
-            View::Changes => self.changes_hints(),
-            View::Edit if self.editor.as_ref().is_some_and(|e| e.insert) => "TYPING  Stop: esc | Save: ctrl+s | Undo: ctrl+z | Find: ctrl+f".to_string(),
-            View::Edit if self.editor.as_ref().is_some_and(|e| e.visual) => "SELECTING  Move: hjkl | Copy: y | Cut: d | Stop: esc".to_string(),
-            View::Edit => "Type: i | Back: esc | Find: / | Select: v | Copy: y | Cut: x | Paste: p | Undo: u | Stage: s | Save: :w | Close: :q | All keys: ?".to_string(),
-        };
-        Line::styled(hints, style::chrome()).render(status, buf);
+        self.draw_status(status, buf);
         if let Some(p) = self.picker.as_mut() {
             p.render(area, buf);
         }
@@ -852,7 +948,7 @@ impl App {
             KeyCode::F(5) => Act::Reload,
             KeyCode::Char('?') => Act::Palette,
             KeyCode::Char('q') => Act::Quit,
-            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S')) if self.in_git => repo_act(c),
+            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W')) if self.in_git => repo_act(c),
             KeyCode::Char('1') => Act::Mode(View::Files),
             KeyCode::Char('2') => Act::Mode(View::Changes),
             KeyCode::Char('3') => Act::Mode(View::Edit),
@@ -917,7 +1013,7 @@ impl App {
     }
 
     /// Keys in the editor when not typing, a small part of vim: i to type,
-    /// hjkl to move, dd, yy, p, u, v, / and n, plus cuvie's q and 1 2 3.
+    /// hjkl to move, dd, yy, p, u, v, / and n, plus kelp's q and 1 2 3.
     fn normal_key(&mut self, k: KeyEvent) -> Result<()> {
         use ratatui_textarea::CursorMove as M;
         let e = self.editor.as_mut().unwrap();
@@ -928,7 +1024,7 @@ impl App {
                     e.visual = false;
                     e.pending = None;
                     e.ta.cancel_selection();
-                    if !had {
+                    if !had && !self.solo {
                         // a second esc goes back; the file stays open in tab 3
                         return self.act(Act::Mode(self.edit_from));
                     }
@@ -1045,7 +1141,7 @@ impl App {
             (_, ':') => return self.act(Act::GoToLine),
             (_, 'q') => return self.act(Act::Quit),
             // capitals act on the whole repository, as on the other tabs; A stays vim's append
-            (_, c @ ('C' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S')) if self.in_git => return self.act(repo_act(c)),
+            (_, c @ ('C' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W')) if self.in_git => return self.act(repo_act(c)),
             (_, 's') => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1093,11 +1189,10 @@ impl App {
             let res = p.mouse(m);
             return self.picked(res);
         }
-        if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-            if let Some(&(_, v)) = self.tabs.iter().find(|(r, _)| m.row == r.y && m.column >= r.x && m.column < r.x + r.width) {
+        if let MouseEventKind::Down(MouseButton::Left) = m.kind
+            && let Some(&(_, v)) = self.tabs.iter().find(|(r, _)| m.row == r.y && m.column >= r.x && m.column < r.x + r.width) {
                 return self.act(v.map_or(Act::CloseEditor, Act::Mode));
             }
-        }
         match self.view {
             View::Files => self.files_mouse(m),
             View::Changes if self.in_git => self.changes_mouse(m),
@@ -1136,6 +1231,8 @@ fn repo_act(c: char) -> Act {
         'F' => Act::Fetch,
         'B' => Act::Branches,
         'L' => Act::Log,
+        'K' => Act::Checkpoints,
+        'W' => Act::Worktrees,
         _ => Act::Stash,
     }
 }
@@ -1151,7 +1248,7 @@ fn run_outside(term: &mut DefaultTerminal, cmd: &[String]) -> Result<()> {
     ratatui::restore();
     let ok = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status().is_ok_and(|s| s.success());
     if !ok {
-        println!("\n{} failed. Press enter to go back to cuvie.", cmd.join(" "));
+        println!("\n{} failed. Press enter to go back to kelp.", cmd.join(" "));
         let _ = std::io::stdin().read_line(&mut String::new());
     }
     *term = ratatui::init();
@@ -1161,6 +1258,10 @@ fn run_outside(term: &mut DefaultTerminal, cmd: &[String]) -> Result<()> {
 
 fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     while !app.quit {
+        // in editor-only mode, closing the file quits
+        if app.solo && app.editor.is_none() {
+            break;
+        }
         if let Some(cmd) = app.pending.take() {
             run_outside(term, &cmd)?;
             app.browse.load();
@@ -1169,32 +1270,46 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             }
         }
         term.draw(|f| app.draw(f))?;
-        // a bar cursor while typing, a block otherwise, as in vim
+        // a bar cursor while typing, a block otherwise, as in vim. Both are
+        // steady: each frame moves the cursor, which restarts a blink timer
         let bar = app.input.is_some() || (app.view == View::Edit && app.editor.as_ref().is_some_and(|e| e.insert));
         if bar != app.cursor_bar {
             app.cursor_bar = bar;
-            let shape = if bar { crossterm::cursor::SetCursorStyle::BlinkingBar } else { crossterm::cursor::SetCursorStyle::SteadyBlock };
+            let shape = if bar { crossterm::cursor::SetCursorStyle::SteadyBar } else { crossterm::cursor::SetCursorStyle::SteadyBlock };
             crossterm::execute!(std::io::stdout(), shape)?;
         }
         // a job, a previewing list or a loading image wants a quick wake-up
         let busy = app.job.is_some() || app.browse.is_loading() || app.picker.as_ref().is_some_and(|p| p.is_preview());
         let wait = if busy { 50 } else { 500 };
         let res = if event::poll(Duration::from_millis(wait))? {
-            match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
-                Event::Mouse(m) => app.mouse(m),
-                Event::Paste(t) => {
-                    app.paste(t);
-                    Ok(())
+            // handle every queued event before drawing again, so a burst of
+            // wheel events from a trackpad scrolls at once instead of lagging
+            let mut res = Ok(());
+            let mut n = 0;
+            loop {
+                let r = match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
+                    Event::Mouse(m) => app.mouse(m),
+                    Event::Paste(t) => {
+                        app.paste(t);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                res = res.and(r);
+                n += 1;
+                if n >= 256 || app.quit || app.pending.is_some() || !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                _ => Ok(()),
             }
+            res
         } else {
             app.browse.poll_image();
             // load a preview only once the selection rests
             match app.picker.as_mut().and_then(|p| p.take_preview()) {
                 Some(Act::ShowCommit(c)) => app.show(git::commit_args(&c)),
                 Some(Act::ShowStash(s)) => app.show(vec![format!("{s}^"), s]),
+                Some(Act::ShowCheckpoint(c)) => app.checkpoint_args(&c).and_then(|a| app.show(a)),
                 _ => Ok(()),
             }
         };
@@ -1209,29 +1324,37 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
 }
 
 const HELP: &str = "\
-cuvie: browse files, review changes and edit, in one window
+kelp: browse files, review changes and edit, in one window
 
 Usage:
-  cuvie                  open here; shows Changes when there are any
-  cuvie <folder>         browse a folder
-  cuvie <file>           edit a file
-  cuvie diff [args]      show changes; args go to git diff (a commit, a range, --cached)
-  cuvie note list [--open] [--json]
-  cuvie note add <file>:<line> [--old] <text>
-  cuvie note reply <id> <text>
-  cuvie note rm <id>
-  cuvie hook prompt|stop   Claude Code hooks that pass on new notes
-  cuvie --help | --version
+  kelp                  open here; shows Changes when there are any
+  kelp <folder>         browse a folder
+  kelp <file>           edit only this file; 1 or 2 shows Files and Changes too.
+                        a new name opens an empty file, made on save
+  kelp <revision>       show changes since a commit or branch, e.g. main or HEAD~3
+  kelp diff [args]      show changes; args go to git diff (a commit, a range, --cached)
+  kelp note list [--open] [--json]
+  kelp note add <file>:<line> [--old] <text>
+  kelp note reply <id> <text>
+  kelp note rm <id>
+  kelp setup [agent...]  install the hooks below into Claude Code, Codex and opencode
+                        (t3code uses the Claude Code and Codex ones)
+  kelp hook prompt|stop  agent hooks: a checkpoint per prompt, and new notes
+  kelp --help | --version
 
-Keys (press ? in cuvie for all of them):
+Keys (press ? in kelp for all of them):
   lowercase letters act on what is under the cursor:
-    / find  v select  y copy  x cut  p paste  d delete  u undo  s stage  e edit
+    / find  v select  y copy  x cut  p paste  d delete  u undo  e edit
+    in Changes: s stages the hunk under the cursor, a the whole file;
+      with lines selected (v), s and d act on only those lines
+    in a commit or checkpoint: d reverts the hunk (or selected lines) in your files
   capitals act on the whole repository, on every tab:
     C commit  A stage all  P push  U pull  F fetch  B branches  L log  S stash
+    K checkpoints (saved at each agent prompt)  W worktrees
   esc backs out one level; 1 2 3 switch tabs; q quits
   in the editor, i starts typing and esc stops; :w saves, :q closes
 
-Claude Code: run /ide in Claude Code and pick cuvie, and Claude sees what is selected.
+Claude Code: run /ide in Claude Code and pick kelp, and Claude sees what is selected.
 ";
 
 fn main() -> Result<()> {
@@ -1242,19 +1365,21 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!("cuvie {}", env!("CARGO_PKG_VERSION"));
+            println!("kelp {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some(a) if a.starts_with('-') && !args.iter().any(|x| x == "diff") => {
-            anyhow::bail!("Unknown option {a}. See cuvie --help");
+            anyhow::bail!("Unknown option {a}. See kelp --help");
         }
         Some("note") => return cli::note(&args[1..]),
         Some("hook") => return cli::hook(args.get(1).map_or("", String::as_str)),
+        Some("setup") => return setup::setup(&args[1..]),
         _ => {}
     }
-    // `cuvie <folder>` browses it; `cuvie diff ...` or a ref shows changes
+    // `kelp <folder>` browses it; `kelp diff ...` or a ref shows changes
     let mut start = std::env::current_dir()?;
     let mut view = None;
+    let mut new_file = None;
     if args.first().is_some_and(|a| a == "diff") {
         args.remove(0);
         view = Some(View::Changes);
@@ -1262,6 +1387,13 @@ fn main() -> Result<()> {
         start = std::fs::canonicalize(p)?;
         args.clear();
         view = Some(View::Files);
+    } else if let [a] = args.as_slice() {
+        // one word that is neither a path nor a git revision is a new file
+        let rev = git::git(&["rev-parse", "-q", "--revs-only", a]).is_ok_and(|o| !o.trim().is_empty());
+        if !rev {
+            new_file = Some(start.join(a));
+            args.clear();
+        }
     }
     let start_dir = if start.is_dir() { start.clone() } else { start.parent().map(PathBuf::from).unwrap_or(start.clone()) };
     std::env::set_current_dir(&start_dir)?;
@@ -1278,7 +1410,7 @@ fn main() -> Result<()> {
     let mut term = ratatui::init();
     // ask the terminal how to draw images: Ghostty's protocol, or blocks
     let images = ratatui_image::picker::Picker::from_query_stdio().ok().or_else(|| Some(ratatui_image::picker::Picker::halfblocks()));
-    crossterm::execute!(std::io::stdout(), EnableMouseCapture, crossterm::event::EnableBracketedPaste, crossterm::cursor::SetCursorStyle::BlinkingBar)?;
+    crossterm::execute!(std::io::stdout(), EnableMouseCapture, crossterm::event::EnableBracketedPaste, crossterm::cursor::SetCursorStyle::SteadyBar)?;
 
     let mut b = browse::Browse::new(start_dir.clone(), images, tints.dark);
     if start.is_file() {
@@ -1288,6 +1420,7 @@ fn main() -> Result<()> {
         view: View::Files,
         edit_from: View::Files,
         editor: None,
+        solo: false,
         find_text: String::new(),
         undo: vec![],
         git_undos: vec![],
@@ -1300,7 +1433,7 @@ fn main() -> Result<()> {
         history: vec![args.clone()],
         hpos: 0,
         args,
-        diff: Diff::new(vec![], &hl, tints),
+        diff: Diff::new(vec![], tints),
         hl,
         store,
         state: git::RepoState::default(),
@@ -1309,8 +1442,9 @@ fn main() -> Result<()> {
         git_sel: 0,
         git_scroll: 0,
         sidebar: true,
-        sidebar_w: 34,
-        dragging: false,
+        sidebar_w: 260,
+        diff_split: 500,
+        drag: Drag::None,
         files_area: Rect::default(),
         git_list: Rect::default(),
         commit_box: Rect::default(),
@@ -1323,6 +1457,7 @@ fn main() -> Result<()> {
         input: None,
         picker: None,
         picker_from: None,
+        labels: Default::default(),
         pending: None,
         job: None,
         message: None,
@@ -1334,17 +1469,31 @@ fn main() -> Result<()> {
         cursor_bar: true,
         quit: false,
     };
+    settings::load(&mut app);
     let loaded = app.reload();
     // with no folder given, open on the changes when there are any
     app.view = view.unwrap_or(if in_git && !app.diff.files.is_empty() { View::Changes } else { View::Files });
-    // `cuvie <file>` opens the file in the editor
-    if start.is_file() {
-        if let Err(e) = app.run_act(Act::EditFile(start.clone(), 1), false) {
+    // `kelp <file>` opens the file in the editor
+    app.solo = new_file.is_some() || start.is_file();
+    if let Some(p) = new_file.filter(|_| !start.is_file()) {
+        if let Err(e) = app.run_act(Act::EditFile(p, 1), false) {
             app.toast(format!("{e:#}"), true);
         }
-    }
+        if let Some(e) = app.editor.as_mut() {
+            e.insert = true;
+        }
+    } else if start.is_file()
+        && let Err(e) = app.run_act(Act::EditFile(start.clone(), 1), false) {
+            app.toast(format!("{e:#}"), true);
+        }
     let res = loaded.and_then(|_| run(&mut term, &mut app));
+    settings::save(&app);
     crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste, crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
     ratatui::restore();
     res
 }
+
+/// Tests that start processes hold this, so a forked child cannot keep a
+/// port open while the IDE test binds it again.
+#[cfg(test)]
+pub static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

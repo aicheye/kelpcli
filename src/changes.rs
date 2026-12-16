@@ -4,7 +4,7 @@ use crate::actions::{self, Act};
 use crate::diff::At;
 use crate::git::{self, Section};
 use crate::picker::Picker;
-use crate::{style, App, Focus};
+use crate::{style, App, Drag, Focus};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -51,57 +51,68 @@ impl App {
         if self.args.is_empty() {
             return "Working tree".into();
         }
+        if let Some(l) = self.labels.get(&self.args) {
+            return l.clone();
+        }
         if let Some(c) = self.commit() {
             return git::git(&["log", "-1", "--format=%h %s", &c]).map_or(c, |s| s.trim().to_string());
         }
-        if let [base, stash] = self.args.as_slice() {
-            if base.starts_with("stash@") {
+        if let [base, stash] = self.args.as_slice()
+            && base.starts_with("stash@") {
                 return stash.clone();
             }
-        }
         self.args.join(" ")
     }
 
-    pub fn changes_hints(&self) -> String {
-        let mut h: Vec<&str> = if self.focus == Focus::Git {
+    /// The status bar for Changes: a mode word and the few keys that
+    /// matter where the cursor is. The rest are under ?.
+    pub fn changes_hints(&self) -> (&'static str, Vec<(&'static str, &'static str)>) {
+        let mut h = if self.focus == Focus::Git {
             match self.git_rows.get(self.git_sel) {
                 Some(GitRow::File(f)) => match self.diff.files[*f].section {
-                    Section::Staged => vec!["Show: enter", "Unstage: s", "Undo: u", "Edit: e", "Commit: C"],
-                    Section::Conflicts => vec!["Show: enter", "Mark resolved: s", "Edit: e"],
-                    _ => vec!["Show: enter", "Stage: s", "Discard: d", "Undo: u", "Edit: e", "Commit: C"],
+                    Section::Staged => vec![("enter", "show"), ("s", "unstage"), ("C", "commit")],
+                    Section::Conflicts => vec![("e", "edit"), ("s", "mark resolved")],
+                    _ => vec![("enter", "show"), ("s", "stage"), ("d", "discard"), ("C", "commit")],
                 },
-                Some(GitRow::Commit(..)) => vec!["Open: enter", "More: right"],
+                Some(GitRow::Commit(..)) => vec![("enter", "open"), ("→", "more")],
                 _ => vec![],
             }
         } else {
+            let lines = self.diff.anchor.is_some();
             match self.diff.at() {
-                At::Note => vec!["Reply: c", "Delete: d"],
-                At::File(Section::Conflicts) | At::Hunk(Section::Conflicts) => vec!["Mark resolved: s", "Edit: e"],
-                At::File(Section::Staged) => vec!["Back: esc", "Find: /", "Unstage: s", "Undo: u", "Fold: left", "Commit: C"],
-                At::Hunk(Section::Staged) => vec!["Back: esc", "Find: /", "Select: v", "Unstage: s", "Undo: u", "Note: c", "Edit: e", "Commit: C"],
-                At::File(Section::Changes) => vec!["Back: esc", "Find: /", "Stage: s", "Discard: d", "Undo: u", "Fold: left"],
-                At::Hunk(Section::Changes) => vec!["Back: esc", "Find: /", "Select: v", "Stage: s", "Discard: d", "Undo: u", "Note: c", "Edit: e"],
-                At::File(Section::Commit) | At::Hunk(Section::Commit) => vec!["Back: esc", "Find: /", "Select: v", "Copy: y", "Note: c", "Next hunk: ]"],
+                At::File(Section::Staged) | At::Hunk(Section::Staged) if lines => vec![("s", "unstage lines"), ("y", "copy")],
+                At::File(Section::Changes) | At::Hunk(Section::Changes) if lines => vec![("s", "stage lines"), ("d", "discard lines"), ("y", "copy")],
+                At::File(Section::Commit) | At::Hunk(Section::Commit) if lines => vec![("d", "revert lines"), ("y", "copy")],
+                At::Note => vec![("c", "reply"), ("d", "delete")],
+                At::File(Section::Conflicts) | At::Hunk(Section::Conflicts) => vec![("e", "edit"), ("s", "mark resolved")],
+                At::File(Section::Staged) | At::Hunk(Section::Staged) => vec![("s", "unstage hunk"), ("a", "unstage file"), ("C", "commit")],
+                At::File(Section::Changes) | At::Hunk(Section::Changes) => vec![("s", "stage hunk"), ("a", "stage file"), ("d", "discard"), ("c", "note")],
+                At::Hunk(Section::Commit) => vec![("d", "revert hunk"), ("c", "note"), ("]", "next hunk"), ("esc", "back")],
+                At::File(Section::Commit) => vec![("c", "note"), ("]", "next hunk"), ("esc", "back")],
                 At::Nothing => vec![],
             }
         };
+        let mut mode = if self.focus == Focus::Git { "GIT" } else { "DIFF" };
         if self.diff.anchor.is_some() && self.focus == Focus::Diff {
-            h = vec!["SELECTING  Move: jk", "Copy: y", "Clear: esc", "Claude sees the selection"];
+            mode = "SELECT";
+            h.push(("esc", "clear"));
         }
         if self.diff.files.is_empty() && self.focus == Focus::Diff {
-            h = if self.args.is_empty() { vec!["Pull: U", "Push: P", "Log: L", "Branches: B"] } else { vec!["Back: esc"] };
+            h = if self.args.is_empty() { vec![("U", "pull"), ("P", "push"), ("L", "log")] } else { vec![("esc", "back")] };
         }
-        if self.state.op.is_some() {
-            h.insert(0, "Continue or abort: ctrl+p");
+        if let Some(op) = self.state.op {
+            mode = op;
+            h.insert(0, ("ctrl+p", "continue or abort"));
         }
-        h.push(if self.focus == Focus::Git { "Diff: tab" } else { "Git pane: tab" });
-        h.push("All keys: ?");
-        h.join(" | ")
+        (mode, h)
     }
 
     /// Draws the git pane and the diff into `body`.
     pub fn draw_changes(&mut self, body: Rect, buf: &mut Buffer) {
-        let side_w = if self.sidebar { self.sidebar_w.min(body.width / 2) } else { 0 };
+        // the diff keeps at least 40 columns; a sidebar under 16 is hidden
+        let side_w = (body.width as u32 * self.sidebar_w as u32 / 1000) as u16;
+        let side_w = if self.sidebar { side_w.min(body.width.saturating_sub(40)) } else { 0 };
+        let side_w = if side_w < 16 { 0 } else { side_w };
         let rule = u16::from(side_w > 0);
         self.files_area = Rect { width: side_w, ..body };
         self.diff_area = Rect { x: body.x + side_w + rule, width: body.width.saturating_sub(side_w + rule), ..body };
@@ -114,7 +125,9 @@ impl App {
         }
         self.diff.height = self.diff_area.height as usize;
         self.diff.set_width(self.diff_area.width);
+        self.diff.set_split(self.diff_split);
         self.diff.focused = self.focus == Focus::Diff;
+        self.diff.highlight(&self.hl);
         (&self.diff).render(self.diff_area, buf);
         if self.diff.files.is_empty() {
             let msg = if self.args.is_empty() { " No changes. Everything is committed." } else { " No differences" };
@@ -250,8 +263,14 @@ impl App {
                 }
             };
             match k.code {
-                KeyCode::Down | KeyCode::Char('j') => return Ok(step(self, 1)),
-                KeyCode::Up | KeyCode::Char('k') => return Ok(step(self, -1)),
+                KeyCode::Down | KeyCode::Char('j') => return {
+                    let _: () = step(self, 1);
+                    Ok(())
+                },
+                KeyCode::Up | KeyCode::Char('k') => return {
+                    let _: () = step(self, -1);
+                    Ok(())
+                },
                 KeyCode::Enter | KeyCode::Right if !matches!(self.git_rows.get(self.git_sel), Some(GitRow::Commit(..))) || k.code == KeyCode::Enter => {
                     return self.git_open()
                 }
@@ -260,11 +279,14 @@ impl App {
                         return self.act(Act::CommitMenu(h));
                     }
                 }
-                KeyCode::Char('s' | 'd' | 'e') => {
-                    if !self.git_target() {
+                // a file in the list is staged whole
+                KeyCode::Char('s' | 'a') => {
+                    return if self.git_target() { self.act(Act::StageFile) } else { Ok(()) };
+                }
+                KeyCode::Char('d' | 'e')
+                    if !self.git_target() => {
                         return Ok(());
                     }
-                }
                 _ => {}
             }
         }
@@ -315,6 +337,7 @@ impl App {
             KeyCode::Enter => Act::Note,
             KeyCode::Delete | KeyCode::Char('d') if self.diff.at() == At::Note => Act::DeleteNote,
             KeyCode::Char('s') => Act::Stage,
+            KeyCode::Char('a') => Act::StageFile,
             KeyCode::Char('d') => Act::Discard,
             KeyCode::Char('e') => Act::Edit,
             _ => {
@@ -344,7 +367,7 @@ impl App {
                 self.diff.hover = None;
                 if inside(self.diff_area) {
                     let i = self.diff.scroll + (m.row - self.diff_area.y) as usize;
-                    let left = self.diff.mode == crate::diff::Mode::Split && m.column < self.diff_area.x + self.diff_area.width / 2;
+                    let left = self.diff.shown() == crate::diff::Mode::Split && m.column < self.diff_area.x + self.diff.half();
                     self.diff.hover = Some((i, left));
                 }
             }
@@ -367,7 +390,10 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.sidebar && m.column == self.files_area.x + self.files_area.width && inside(Rect { width: self.files_area.width + 1, ..self.files_area }) {
-                    self.dragging = true;
+                    self.drag = Drag::Sidebar;
+                } else if self.diff.shown() == crate::diff::Mode::Split && inside(self.diff_area) && m.column == self.diff_area.x + self.diff.half() {
+                    // the column where the old and new sides meet
+                    self.drag = Drag::DiffSplit;
                 } else if inside(self.commit_box) {
                     self.act(Act::Commit)?;
                 } else if inside(self.push_button) {
@@ -386,7 +412,7 @@ impl App {
                     if let Some(GitRow::File(f)) = self.git_rows.get(i).cloned() {
                         self.diff.goto_file(f);
                         if on_button {
-                            self.act(Act::Stage)?;
+                            self.act(Act::StageFile)?;
                         }
                     } else {
                         self.git_open()?;
@@ -405,7 +431,7 @@ impl App {
                             return Ok(());
                         }
                     }
-                    self.left = m.column < self.diff_area.x + self.diff_area.width / 2;
+                    self.left = m.column < self.diff_area.x + self.diff.half();
                     self.diff.click(m.row - self.diff_area.y, m.column - self.diff_area.x);
                     // dragging from here selects lines
                     self.diff.anchor = Some(self.diff.cursor);
@@ -414,7 +440,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Right) if inside(self.diff_area) => {
                 self.focus = Focus::Diff;
-                self.left = m.column < self.diff_area.x + self.diff_area.width / 2;
+                self.left = m.column < self.diff_area.x + self.diff.half();
                 self.diff.select_row(m.row - self.diff_area.y);
                 self.picker = Some(Picker::menu(actions::context(self), m.column, m.row + 1));
             }
@@ -433,11 +459,16 @@ impl App {
                     _ => {}
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                self.sidebar_w = m.column.saturating_sub(self.files_area.x).max(16);
+            MouseEventKind::Drag(MouseButton::Left) if self.drag == Drag::Sidebar => {
+                let x = m.column.saturating_sub(self.files_area.x) as u32;
+                self.sidebar_w = (x * 1000 / self.diff_area.right().saturating_sub(self.files_area.x).max(1) as u32).clamp(100, 700) as u16;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag == Drag::DiffSplit => {
+                let x = m.column.saturating_sub(self.diff_area.x) as u32;
+                self.diff_split = (x * 1000 / self.diff_area.width.max(1) as u32).clamp(150, 850) as u16;
             }
             MouseEventKind::Up(_) => {
-                self.dragging = false;
+                self.drag = Drag::None;
                 self.diff_drag = false;
                 if self.diff.anchor == Some(self.diff.cursor) {
                     self.diff.anchor = None;

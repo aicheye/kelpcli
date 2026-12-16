@@ -1,4 +1,5 @@
-//! `cuvie note ...` for agents and `cuvie hook prompt|stop` for Claude Code.
+//! `kelp note ...` for agents and `kelp hook prompt|stop` for coding agents
+//! (Claude Code and Codex send the same hook JSON; see setup.rs).
 use crate::notes::{git_dir, Note, Store};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -6,10 +7,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage:
-  cuvie note list [--open] [--json]
-  cuvie note add <file>:<line> [--old] <text>
-  cuvie note reply <id> <text>
-  cuvie note rm <id>
+  kelp note list [--open] [--json]
+  kelp note add <file>:<line> [--old] <text>
+  kelp note reply <id> <text>
+  kelp note rm <id>
 options: --repo <dir> (default: current directory), --author <name> (default: claude)";
 
 pub fn note(args: &[String]) -> Result<()> {
@@ -51,6 +52,7 @@ pub fn note(args: &[String]) -> Result<()> {
                 body: text.join(" "),
                 author,
                 parent: None,
+                anchor: vec![],
             };
             println!("{}", store.add(note)?);
         }
@@ -65,10 +67,10 @@ fn state_file(session: &str) -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
-    base.join("cuvie").join(session)
+    base.join("kelp").join(session)
 }
 
-/// Claude Code hook. `prompt` prints user notes this session has not seen;
+/// Agent hook. `prompt` saves a checkpoint and prints user notes this session has not seen;
 /// `stop` blocks the stop once per seen note that still has no reply.
 pub fn hook(mode: &str) -> Result<()> {
     let mut input = String::new();
@@ -76,11 +78,20 @@ pub fn hook(mode: &str) -> Result<()> {
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
     let (Some(sid), Some(cwd)) = (v["session_id"].as_str(), v["cwd"].as_str()) else { return Ok(()) };
     let Ok(gd) = git_dir(Path::new(cwd)) else { return Ok(()) };
-    if !gd.join("cuvie/notes.json").exists() {
+    if mode == "prompt" {
+        // a checkpoint of the files before Claude works on this prompt;
+        // a failure must not block the prompt, so it is only logged
+        if let Err(e) = crate::checkpoints::create(Path::new(cwd), v["prompt"].as_str().unwrap_or("")) {
+            eprintln!("kelp checkpoint: {e:#}");
+        }
+    }
+    if !gd.join("kelp/notes.json").exists() {
         return Ok(());
     }
     let store = Store::open(Path::new(cwd))?;
-    let root = gd.parent().unwrap_or(&gd).display().to_string();
+    // the worktree's top folder; in a linked worktree the git dir is not inside it
+    let top = std::process::Command::new("git").arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel"]).output()?;
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
     let key = gd.display().to_string();
     let state = state_file(sid);
     let text = std::fs::read_to_string(&state).unwrap_or_default();
@@ -110,7 +121,7 @@ pub fn hook(mode: &str) -> Result<()> {
             if new.is_empty() {
                 return Ok(());
             }
-            println!("The user left these notes in the cuvie window for {root}.");
+            println!("The user left these notes in the kelp window for {root}.");
             println!("Treat them as part of this request: act on each one, then reply to it with what you did, or why you did not, so the reply shows under the note:");
             println!("  {reply}\n");
             for n in &new {
@@ -127,7 +138,7 @@ pub fn hook(mode: &str) -> Result<()> {
             if pending.is_empty() {
                 return Ok(());
             }
-            let mut reason = format!("These cuvie notes from the user have no reply yet. Reply to each with `{reply}` saying what you changed, or why you did not:\n");
+            let mut reason = format!("These kelp notes from the user have no reply yet. Reply to each with `{reply}` saying what you changed, or why you did not:\n");
             for n in &pending {
                 reason += &describe(n);
                 reason.push('\n');
@@ -135,7 +146,7 @@ pub fn hook(mode: &str) -> Result<()> {
             }
             println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));
         }
-        _ => bail!("usage: cuvie hook prompt|stop"),
+        _ => bail!("usage: kelp hook prompt|stop"),
     }
     std::fs::create_dir_all(state.parent().unwrap())?;
     use std::io::Write;

@@ -47,8 +47,8 @@ struct NoteRow {
 
 pub struct Diff {
     pub files: Vec<File>,
-    /// spans[file][hunk][line]
-    spans: Vec<Vec<Vec<Vec<Span<'static>>>>>,
+    /// spans[file][hunk][line], None until the hunk is first on screen
+    spans: Vec<Vec<Option<Vec<Vec<Span<'static>>>>>>,
     tints: Tints,
     pub mode: Mode,
     rows: Vec<Row>,
@@ -58,6 +58,8 @@ pub struct Diff {
     pub notes: Vec<Note>,
     note_rows: Vec<NoteRow>,
     width: u16,
+    /// where the old/new columns meet, in thousandths of the width
+    split: u16,
     /// folded files by section and path; reload moves a fold with its file
     pub folded: HashSet<(Section, String)>,
     /// whether the diff has the keys; the cursor row is bold only then
@@ -80,35 +82,49 @@ pub enum At {
 }
 
 impl Diff {
-    pub fn new(files: Vec<File>, hl: &Highlighter, tints: Tints) -> Self {
-        let spans = files
-            .iter()
-            .map(|f| {
-                f.hunks
-                    .iter()
-                    .map(|h| {
-                        // each side is highlighted as its own stretch of the file
-                        let side = |keep: Kind| -> Vec<usize> {
-                            (0..h.lines.len()).filter(|&i| h.lines[i].kind != keep).collect()
-                        };
-                        let (old, new) = (side(Kind::Add), side(Kind::Del));
-                        let mut out = vec![Vec::new(); h.lines.len()];
-                        for idx in [old, new] {
-                            let text: Vec<&str> = idx.iter().map(|&i| h.lines[i].text.as_str()).collect();
-                            for (i, s) in idx.iter().zip(hl.lines(&f.path, &text)) {
-                                if out[*i].is_empty() || h.lines[*i].kind != Kind::Ctx {
-                                    out[*i] = s;
-                                }
-                            }
-                        }
-                        out
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut d = Diff { files, spans, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, folded: HashSet::new(), focused: true, anchor: None, visual: false, hover: None };
+    pub fn new(files: Vec<File>, tints: Tints) -> Self {
+        // filled in by `highlight` for the hunks on screen
+        let spans = files.iter().map(|f| vec![None; f.hunks.len()]).collect();
+        let mut d = Diff { files, spans, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, split: 500, folded: HashSet::new(), focused: true, anchor: None, visual: false, hover: None };
         d.build_rows();
         d
+    }
+
+    /// Colours the hunks with rows on screen. Hunks over 3000 lines stay
+    /// plain, since colouring one takes about 70 ms per 3000 lines.
+    pub fn highlight(&mut self, hl: &Highlighter) {
+        let end = (self.scroll + self.height).min(self.rows.len());
+        for i in self.scroll..end {
+            let (f, h) = match self.rows[i] {
+                Row::Line(f, h, _) | Row::Pair(f, h, ..) | Row::Hunk(f, h) => (f, h),
+                _ => continue,
+            };
+            if self.spans[f][h].is_some() {
+                continue;
+            }
+            let (file, hunk) = (&self.files[f], &self.files[f].hunks[h]);
+            let mut out = vec![Vec::new(); hunk.lines.len()];
+            if hunk.lines.len() <= 3000 {
+                // each side is highlighted as its own stretch of the file
+                for keep in [Kind::Add, Kind::Del] {
+                    let idx: Vec<usize> = (0..hunk.lines.len()).filter(|&i| hunk.lines[i].kind != keep).collect();
+                    let text: Vec<&str> = idx.iter().map(|&i| hunk.lines[i].text.as_str()).collect();
+                    for (&i, s) in idx.iter().zip(hl.lines(&file.path, &text)) {
+                        if out[i].is_empty() || hunk.lines[i].kind != Kind::Ctx {
+                            out[i] = s;
+                        }
+                    }
+                }
+            } else {
+                out = hunk.lines.iter().map(|l| vec![Span::raw(l.text.clone())]).collect();
+            }
+            self.spans[f][h] = Some(out);
+        }
+    }
+
+    /// The layout drawn: two columns only when each gets 42 or more.
+    pub fn shown(&self) -> Mode {
+        if self.width < 84 { Mode::Unified } else { self.mode }
     }
 
     pub fn toggle_mode(&mut self) {
@@ -129,6 +145,19 @@ impl Diff {
             self.width = w;
             self.build_rows();
         }
+    }
+
+    /// Note boxes follow the column split, so a new split rebuilds the rows.
+    pub fn set_split(&mut self, split: u16) {
+        if split != self.split {
+            self.split = split;
+            self.build_rows();
+        }
+    }
+
+    /// The width of the old column in two-column mode.
+    pub fn half(&self) -> u16 {
+        (self.width as u32 * self.split as u32 / 1000) as u16
     }
 
     /// Adds the rows of every thread anchored at `side`:`line` of `path`.
@@ -170,8 +199,8 @@ impl Diff {
     pub fn box_for(&self, side: &str, reply: bool) -> (u16, u16) {
         let w = self.width;
         let indent = if reply { 4 } else { 0 };
-        let half = w / 2;
-        let (x, bw) = match (self.mode, side) {
+        let half = self.half();
+        let (x, bw) = match (self.shown(), side) {
             (Mode::Split, "new") if w >= 84 => (half + indent, w - half - indent),
             (Mode::Split, _) if w >= 84 => (indent, half - indent),
             _ => (4 + indent, w.saturating_sub(4 + indent)),
@@ -228,7 +257,7 @@ impl Diff {
                     }
                     v
                 };
-                if self.mode == Mode::Unified {
+                if self.shown() == Mode::Unified {
                     for (li, l) in h.lines.iter().enumerate() {
                         rows.push(Row::Line(fi, hi, li));
                         self.push_notes(&mut rows, &f.path, &anchor(l));
@@ -378,12 +407,11 @@ impl Diff {
     /// folds or unfolds it.
     pub fn click(&mut self, row: u16, col: u16) {
         self.select_row(row);
-        if let Some(Row::File(f)) = self.rows.get(self.cursor).copied() {
-            if col < 2 && self.scroll + row as usize == self.cursor {
+        if let Some(Row::File(f)) = self.rows.get(self.cursor).copied()
+            && col < 2 && self.scroll + row as usize == self.cursor {
                 let folded = self.is_folded(f);
                 self.fold(f, !folded);
             }
-        }
     }
 
     pub fn select_row(&mut self, row: u16) {
@@ -522,7 +550,7 @@ impl Diff {
     }
 
     /// Paints one side of a line: rail, number, sign, code.
-    fn cell(&self, buf: &mut Buffer, area: Rect, f: usize, h: usize, l: Option<usize>, unified: bool, sel: bool) {
+    fn cell(&self, buf: &mut Buffer, area: Rect, (f, h, l): (usize, usize, Option<usize>), unified: bool, sel: bool) {
         let Some(li) = l else {
             if sel {
                 buf.set_style(area, Style::new().bg(style::SEL));
@@ -558,7 +586,10 @@ impl Diff {
             Span::styled(gutter, style::chrome()),
             Span::styled(format!("{sign} "), sign_style),
         ];
-        spans.extend(self.spans[f][h][li].iter().cloned());
+        match &self.spans[f][h] {
+            Some(hunk) => spans.extend(hunk[li].iter().cloned()),
+            None => spans.push(Span::raw(line.text.clone())),
+        }
         Line::from(spans).style(row_style).render(area, buf);
     }
 }
@@ -629,13 +660,13 @@ impl Diff {
                     let text = self.files[f].hunks[h].header.clone();
                     Line::from(vec![Span::styled("▌", style::chrome()), Span::styled(text, style::chrome())]).render(r, buf);
                 }
-                Row::Line(f, h, l) => self.cell(buf, r, f, h, Some(l), true, sel),
+                Row::Line(f, h, l) => self.cell(buf, r, (f, h, Some(l)), true, sel),
                 Row::Pair(f, h, a, b) => {
-                    let half = r.width / 2;
+                    let half = self.half().min(r.width);
                     let left = Rect { width: half, ..r };
                     let right = Rect { x: r.x + half, width: r.width - half, ..r };
-                    self.cell(buf, left, f, h, a, false, sel);
-                    self.cell(buf, right, f, h, b, false, sel);
+                    self.cell(buf, left, (f, h, a), false, sel);
+                    self.cell(buf, right, (f, h, b), false, sel);
                 }
             }
             // a button that adds a note on this line, as in hunk
@@ -696,6 +727,31 @@ impl Diff {
         a.min(self.cursor)..=a.max(self.cursor)
     }
 
+    /// With lines selected (v), the changed lines in the selection, in the
+    /// first file it touches: (file, [(hunk, line indexes)]).
+    pub fn selected_changes(&self) -> Option<(usize, crate::git::LinePick)> {
+        self.anchor?;
+        let mut file = None;
+        let mut sel: crate::git::LinePick = vec![];
+        for i in self.selected_rows() {
+            let (f, h, ls) = match self.rows.get(i)? {
+                Row::Line(f, h, l) => (*f, *h, [Some(*l), None]),
+                Row::Pair(f, h, a, b) => (*f, *h, [*a, *b]),
+                _ => continue,
+            };
+            if *file.get_or_insert(f) != f {
+                break;
+            }
+            if sel.last().is_none_or(|(x, _)| *x != h) {
+                sel.push((h, HashSet::new()));
+            }
+            let set = &mut sel.last_mut().unwrap().1;
+            set.extend(ls.into_iter().flatten().filter(|&l| self.files[f].hunks[h].lines[l].kind != Kind::Ctx));
+        }
+        sel.retain(|(_, s)| !s.is_empty());
+        Some((file?, sel)).filter(|(_, s)| !s.is_empty())
+    }
+
     /// The code lines in the selection on one side, in the cursor's file:
     /// (file, first line, last line, text). Lines count from 1.
     pub fn selected_lines(&self, left: bool) -> Option<(String, u32, u32, String)> {
@@ -741,17 +797,16 @@ impl Diff {
             _ => return None,
         };
         let w = self.width;
-        let x = match (self.mode, left) {
-            (Mode::Split, true) => (w / 2).saturating_sub(4),
+        let x = match (self.shown(), left) {
+            (Mode::Split, true) => self.half().saturating_sub(4),
             _ => w.saturating_sub(4),
         };
         // only on a side that has a line
-        if let Some(Row::Pair(_, _, a, b)) = self.rows.get(i) {
-            if (left && a.is_none()) || (!left && b.is_none()) {
+        if let Some(Row::Pair(_, _, a, b)) = self.rows.get(i)
+            && ((left && a.is_none()) || (!left && b.is_none())) {
                 return None;
             }
-        }
-        Some((x, left && self.mode == Mode::Split))
+        Some((x, left && self.shown() == Mode::Split))
     }
 }
 
