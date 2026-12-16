@@ -1,0 +1,316 @@
+//! Claude Code's IDE connection, as the VS Code extension offers it: a
+//! WebSocket server on localhost, found through ~/.claude/ide/<port>.lock.
+//! Claude Code then shows what is open and selected in cuvie, and reads it
+//! through tools. Protocol notes: claudecode.nvim's PROTOCOL.md.
+use serde_json::{json, Value};
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tungstenite::Message;
+
+/// What cuvie shows now. Lines and characters count from 0; `end` is just
+/// past the last selected character.
+#[derive(Clone, Default, PartialEq)]
+pub struct Selection {
+    pub path: String,
+    pub text: String,
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
+#[derive(Default)]
+struct Shared {
+    selection: Option<Selection>,
+    /// open file in the editor and whether it has unsaved changes
+    open: Option<(String, bool)>,
+    root: String,
+    clients: Vec<Sender<String>>,
+}
+
+/// Requests from Claude Code that the window carries out.
+pub enum Command {
+    Open(PathBuf, usize),
+}
+
+pub struct Ide {
+    shared: Arc<Mutex<Shared>>,
+    lock: PathBuf,
+    token: String,
+    pub commands: Receiver<Command>,
+    last: Option<Selection>,
+}
+
+fn token() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Ide {
+    pub fn start(root: &str) -> Option<Ide> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let token = token();
+        let shared = Arc::new(Mutex::new(Shared { root: root.into(), ..Default::default() }));
+        let (tx, rx) = channel();
+        let (sh, tk) = (shared.clone(), token.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (sh, tk, tx) = (sh.clone(), tk.clone(), tx.clone());
+                std::thread::spawn(move || serve(stream, sh, tk, tx));
+            }
+        });
+        let dir = PathBuf::from(std::env::var("HOME").ok()?).join(".claude/ide");
+        std::fs::create_dir_all(&dir).ok()?;
+        // a cuvie that was killed leaves its lock file; remove those whose process is gone
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(v) = std::fs::read_to_string(f.path()).map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default()) else { continue };
+            let pid = v["pid"].as_u64().unwrap_or(0);
+            if v["ideName"] == "cuvie" && !PathBuf::from(format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        let ide = Ide { shared, lock: dir.join(format!("{port}.lock")), token, commands: rx, last: None };
+        ide.write_lock(root);
+        Some(ide)
+    }
+
+    /// The lock file names the folder Claude Code must be started in to see
+    /// cuvie, so it follows the repository open in cuvie.
+    pub fn write_lock(&self, root: &str) {
+        let lock = json!({
+            "pid": std::process::id(),
+            "workspaceFolders": [root],
+            "ideName": "cuvie",
+            "transport": "ws",
+            "authToken": self.token,
+        });
+        let _ = std::fs::write(&self.lock, lock.to_string());
+        self.shared.lock().unwrap().root = root.into();
+    }
+
+    /// Tells connected Claude Code sessions what is selected, when it changed.
+    pub fn update(&mut self, sel: Option<Selection>, open: Option<(String, bool)>) {
+        let mut sh = self.shared.lock().unwrap();
+        sh.open = open;
+        if sel == self.last {
+            return;
+        }
+        self.last = sel.clone();
+        let Some(s) = sel else { return };
+        sh.selection = Some(s.clone());
+        let note = json!({"jsonrpc": "2.0", "method": "selection_changed", "params": selection_json(&s)}).to_string();
+        sh.clients.retain(|c| c.send(note.clone()).is_ok());
+    }
+
+    pub fn clients(&self) -> usize {
+        self.shared.lock().unwrap().clients.len()
+    }
+}
+
+impl Drop for Ide {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock);
+    }
+}
+
+fn selection_json(s: &Selection) -> Value {
+    json!({
+        "text": s.text,
+        "filePath": s.path,
+        "fileUrl": format!("file://{}", s.path),
+        "selection": {
+            "start": {"line": s.start.0, "character": s.start.1},
+            "end": {"line": s.end.0, "character": s.end.1},
+            "isEmpty": s.start == s.end,
+        }
+    })
+}
+
+/// One Claude Code connection: checks the token, then answers requests and
+/// forwards selection changes.
+fn serve(stream: TcpStream, sh: Arc<Mutex<Shared>>, token: String, cmds: Sender<Command>) {
+    let check = |req: &tungstenite::handshake::server::Request, resp| {
+        log("request", &format!("{:?}", req.headers().iter().filter(|(k, _)| *k != "x-claude-code-ide-authorization").collect::<Vec<_>>()));
+        let ok = req.headers().get("x-claude-code-ide-authorization").is_some_and(|v| v.as_bytes() == token.as_bytes());
+        if ok {
+            // Claude Code asks for the "mcp" subprotocol and leaves when the reply does not name it
+            let mut resp: tungstenite::handshake::server::Response = resp;
+            if req.headers().get("sec-websocket-protocol").is_some_and(|v| v.as_bytes().split(|b| *b == b',').any(|p| p.trim_ascii() == b"mcp")) {
+                resp.headers_mut().insert("sec-websocket-protocol", tungstenite::http::HeaderValue::from_static("mcp"));
+            }
+            Ok(resp)
+        } else {
+            let mut e = tungstenite::handshake::server::ErrorResponse::new(Some("bad token".into()));
+            *e.status_mut() = tungstenite::http::StatusCode::UNAUTHORIZED;
+            Err(e)
+        }
+    };
+    let mut ws = match tungstenite::accept_hdr(stream, check) {
+        Ok(ws) => ws,
+        Err(e) => {
+            log("handshake", &e.to_string());
+            return;
+        }
+    };
+    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(100)));
+    let (tx, rx) = channel();
+    {
+        // a new session gets the current selection straight away
+        let mut s = sh.lock().unwrap();
+        if let Some(sel) = &s.selection {
+            let _ = tx.send(json!({"jsonrpc": "2.0", "method": "selection_changed", "params": selection_json(sel)}).to_string());
+        }
+        s.clients.push(tx);
+    }
+    loop {
+        while let Ok(note) = rx.try_recv() {
+            log("note", &note);
+            if ws.send(Message::text(note)).is_err() {
+                return;
+            }
+        }
+        match ws.read() {
+            Ok(Message::Text(t)) => {
+                // the selection sent at connect can come too early, so send it again once ready
+                if t.contains("\"notifications/initialized\"") {
+                    if let Some(sel) = &sh.lock().unwrap().selection {
+                        let note = json!({"jsonrpc": "2.0", "method": "selection_changed", "params": selection_json(sel)}).to_string();
+                        if ws.send(Message::text(note)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                if let Some(reply) = handle(&t, &sh, &cmds) {
+                    if ws.send(Message::text(reply)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(Message::Close(c)) => {
+                log("close", &format!("{c:?}"));
+                return;
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                let _ = ws.flush();
+            }
+            Err(e) => {
+                log("error", &e.to_string());
+                return;
+            }
+        }
+    }
+}
+
+fn text(v: Value) -> Value {
+    json!({"content": [{"type": "text", "text": v.to_string()}]})
+}
+
+fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+    json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
+}
+
+/// With CUVIE_IDE_LOG set, every message goes to that file, to debug.
+fn log(dir: &str, msg: &str) {
+    if let Ok(p) = std::env::var("CUVIE_IDE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{dir} {msg}");
+        }
+    }
+}
+
+fn handle(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> Option<String> {
+    log("<", msg);
+    let reply = handle_inner(msg, sh, cmds);
+    if let Some(r) = &reply {
+        log(">", r);
+    }
+    reply
+}
+
+fn handle_inner(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> Option<String> {
+    let req: Value = serde_json::from_str(msg).ok()?;
+    let id = req.get("id")?.clone();
+    let method = req["method"].as_str().unwrap_or("");
+    let params = &req["params"];
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-03-26"),
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "cuvie", "version": env!("CARGO_PKG_VERSION")},
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": [
+            tool("getCurrentSelection", "What is selected in cuvie, or the line under the cursor", json!({}), &[]),
+            tool("getLatestSelection", "The last selection in cuvie", json!({}), &[]),
+            tool("getOpenEditors", "The file open in cuvie's editor", json!({}), &[]),
+            tool("getWorkspaceFolders", "The repository open in cuvie", json!({}), &[]),
+            tool("getDiagnostics", "Problems in files; cuvie reports none", json!({"uri": {"type": "string"}}), &[]),
+            tool("checkDocumentDirty", "Whether a file has unsaved changes in cuvie", json!({"filePath": {"type": "string"}}), &["filePath"]),
+            tool("openFile", "Open a file in cuvie's editor", json!({"filePath": {"type": "string"}, "startText": {"type": "string"}}), &["filePath"]),
+        ]}),
+        "prompts/list" => json!({"prompts": []}),
+        "resources/list" => json!({"resources": []}),
+        "tools/call" => {
+            let args = &params["arguments"];
+            let s = sh.lock().unwrap();
+            match params["name"].as_str().unwrap_or("") {
+                "getCurrentSelection" | "getLatestSelection" => match &s.selection {
+                    Some(sel) => {
+                        let mut v = selection_json(sel);
+                        v["success"] = json!(true);
+                        text(v)
+                    }
+                    None => text(json!({"success": false, "message": "No active editor found"})),
+                },
+                "getOpenEditors" => {
+                    let tabs: Vec<Value> = s
+                        .open
+                        .iter()
+                        .map(|(p, dirty)| {
+                            let label = p.rsplit('/').next().unwrap_or(p);
+                            json!({"uri": format!("file://{p}"), "isActive": true, "label": label, "languageId": "", "isDirty": dirty})
+                        })
+                        .collect();
+                    text(json!({"tabs": tabs}))
+                }
+                "getWorkspaceFolders" => {
+                    let name = s.root.rsplit('/').next().unwrap_or("");
+                    text(json!({"success": true, "folders": [{"name": name, "uri": format!("file://{}", s.root), "path": s.root}], "rootPath": s.root}))
+                }
+                "getDiagnostics" => text(json!([])),
+                "checkDocumentDirty" => {
+                    let p = args["filePath"].as_str().unwrap_or("");
+                    match &s.open {
+                        Some((o, d)) if o == p => text(json!({"success": true, "filePath": p, "isDirty": d, "isUntitled": false})),
+                        _ => text(json!({"success": false, "message": format!("Document not open: {p}")})),
+                    }
+                }
+                "openFile" => {
+                    let p = args["filePath"].as_str().unwrap_or("");
+                    let path = if p.starts_with('/') { PathBuf::from(p) } else { PathBuf::from(&s.root).join(p) };
+                    // startText picks the line to open at
+                    let line = args["startText"]
+                        .as_str()
+                        .filter(|t| !t.is_empty())
+                        .and_then(|t| std::fs::read_to_string(&path).ok().and_then(|c| c.find(t).map(|i| c[..i].lines().count().max(1))))
+                        .unwrap_or(1);
+                    let _ = cmds.send(Command::Open(path.clone(), line));
+                    json!({"content": [{"type": "text", "text": format!("Opened file: {}", path.display())}]})
+                }
+                other => {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("cuvie has no tool {other}")}}).to_string())
+                }
+            }
+        }
+        _ => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Unknown method {method}")}}).to_string()),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
+}
