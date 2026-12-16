@@ -172,7 +172,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Stash changes", "S", Act::Stash),
             item("Pop stash", "", Act::StashPop),
             item("Stashes", "", Act::Stashes),
-            item("Checkpoints (one per Claude prompt)", "K", Act::Checkpoints),
+            item("Checkpoints (one per agent prompt)", "K", Act::Checkpoints),
             item("Save a checkpoint now", "", Act::NewCheckpoint),
             item("Commit in editor", "", Act::CommitInEditor),
             item("Amend last commit", "", Act::Amend),

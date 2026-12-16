@@ -88,6 +88,8 @@ pub struct App {
     store: notes::Store,
     /// the selection last written for the agent hooks, so it is written once per change
     shared: Option<ide::Selection>,
+    /// what this window wrote to selection.json, so it removes only its own
+    shared_raw: String,
     state: git::RepoState,
     /// recent commits for the git pane: (hash, subject)
     recent: Vec<(String, String)>,
@@ -351,12 +353,15 @@ impl App {
                 // the time makes picking the same lines again a new selection
                 let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                 let v = serde_json::json!({ "path": s.path, "start": s.start.0 + 1, "end": s.end.0 + 1, "text": s.text, "at": at });
+                self.shared_raw = v.to_string();
                 let _ = std::fs::create_dir_all(file.parent().unwrap());
-                let _ = std::fs::write(&file, v.to_string());
+                let _ = std::fs::write(&file, &self.shared_raw);
             }
-            None => {
+            // another kelp window on this repo may have written a newer selection since
+            None if std::fs::read_to_string(&file).is_ok_and(|t| t == self.shared_raw) => {
                 let _ = std::fs::remove_file(&file);
             }
+            None => {}
         }
         self.shared = sel;
     }
@@ -1506,6 +1511,7 @@ fn main() -> Result<()> {
         cursor_bar: true,
         quit: false,
         shared: None,
+        shared_raw: String::new(),
     };
     settings::load(&mut app);
     let loaded = app.reload();
