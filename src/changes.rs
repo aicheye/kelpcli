@@ -293,7 +293,7 @@ impl App {
         let page = self.diff.height.max(2) as isize - 1;
         let n = self.diff.files.len().max(1);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
-        // shift+arrows select lines, to copy them or ask Claude about them
+        // shift+arrows select lines, to copy them or ask an agent about them
         if matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) || (matches!(k.code, KeyCode::Char(_)) && !ctrl) {
             if shift && matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) {
                 self.diff.anchor.get_or_insert(self.diff.cursor);
