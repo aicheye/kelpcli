@@ -116,7 +116,7 @@ pub fn hook(mode: &str) -> Result<()> {
     let (Some(sid), Some(cwd)) = (v["session_id"].as_str(), v["cwd"].as_str()) else { return Ok(()) };
     let Ok(gd) = git_dir(Path::new(cwd)) else { return Ok(()) };
     if mode == "prompt" {
-        // a checkpoint of the files before Claude works on this prompt;
+        // a checkpoint of the files before the agent works on this prompt;
         // a failure must not block the prompt, so it is only logged
         if let Err(e) = crate::checkpoints::create(Path::new(cwd), v["prompt"].as_str().unwrap_or("")) {
             eprintln!("kelp checkpoint: {e:#}");

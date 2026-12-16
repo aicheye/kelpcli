@@ -511,6 +511,11 @@ mod tests {
         let f = super::parse(&git_in(&d, &["diff", "--cached", "--", "n.txt"], None), Section::Staged).remove(0);
         git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch_lines(&pick(&f, &["z"]), true)));
         assert_eq!(git_in(&d, &["show", ":n.txt"], None), "x\n");
+        // an untracked file: discard one of its lines in the working tree
+        std::fs::write(d.join("u.txt"), "p\nq\nr\n").unwrap();
+        let f = super::untracked_from("u.txt", b"p\nq\nr\n".to_vec());
+        git_in(&d, &["apply", "-R"], Some(&f.patch_lines(&pick(&f, &["q"]), true)));
+        assert_eq!(std::fs::read_to_string(d.join("u.txt")).unwrap(), "p\nr\n");
         // a deleted file: stage the removal of one line
         git_in(&d, &["add", "a.txt"], None);
         git_in(&d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-gpg-sign", "-m", "2"], None);
