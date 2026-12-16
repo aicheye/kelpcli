@@ -1,4 +1,4 @@
-//! Everything cuvie can do. Keys, the command palette and the right-click
+//! Everything kelp can do. Keys, the command palette and the right-click
 //! menu all run an `Act`. Git work goes through the git command; slow
 //! commands run as background jobs.
 use crate::diff::At;
@@ -44,6 +44,27 @@ pub enum Act {
     StashMenu(String),
     StashRun(&'static str, String),
     ShowStash(String),
+    Checkpoints,
+    NewCheckpoint,
+    NewBranchFrom(String),
+    RenameBranch(String),
+    PushBranch(String),
+    DeleteRemoteBranch(String),
+    /// switch, carrying uncommitted changes through a stash
+    SwitchCarry(String),
+    Worktrees,
+    NewWorktree,
+    /// open branch `b` in a worktree, making one when it has none
+    WorktreeFor(String),
+    OpenWorktree(String),
+    WorktreeMenu(String),
+    RemoveWorktree(String, bool),
+    CheckpointMenu(String),
+    /// what changed after this checkpoint's prompt, up to the next one
+    ShowCheckpoint(String),
+    /// everything that changed since this checkpoint
+    CheckpointSince(String),
+    RestoreCheckpoint(String),
     Back,
     Forward,
     WorkingTree,
@@ -105,6 +126,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Close file", ":q", Act::CloseEditor),
             item("Find", "/", Act::Find),
             item("Go to line", ":", Act::GoToLine),
+            item("New file or folder (end with /)", "", Act::Create),
         ]),
         View::Changes => {
             if let Some(op) = app.state.op {
@@ -115,7 +137,8 @@ pub fn palette(app: &App) -> Vec<Item> {
                 v.extend(commit_items(&c));
             }
             v.extend([
-                item("Stage or unstage", "s", Act::Stage),
+                item("Stage or unstage hunk", "s", Act::Stage),
+                item("Stage or unstage whole file", "a", Act::StageFile),
                 item("Discard changes", "d", Act::Discard),
                 item("Undo last stage or discard", "u", Act::Undo),
                 item("Add note", "c", Act::Note),
@@ -129,6 +152,7 @@ pub fn palette(app: &App) -> Vec<Item> {
                 item("Fold or unfold all files", "=", Act::FoldAll),
                 item("Two columns or one", "|", Act::ToggleView),
                 item("Show or hide git pane", "ctrl+b", Act::ToggleFiles),
+                item("New file or folder (end with /)", "", Act::Create),
                 item("Working tree", "alt+home", Act::WorkingTree),
             ]);
         }
@@ -142,10 +166,14 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Fetch", "F", Act::Fetch),
             item("Branches", "B", Act::Branches),
             item("New branch", "", Act::NewBranch),
+            item("Worktrees", "W", Act::Worktrees),
+            item("New branch in a new worktree", "", Act::NewWorktree),
             item("Log", "L", Act::Log),
             item("Stash changes", "S", Act::Stash),
             item("Pop stash", "", Act::StashPop),
             item("Stashes", "", Act::Stashes),
+            item("Checkpoints (one per Claude prompt)", "K", Act::Checkpoints),
+            item("Save a checkpoint now", "", Act::NewCheckpoint),
             item("Commit in editor", "", Act::CommitInEditor),
             item("Amend last commit", "", Act::Amend),
             item("Amend last commit, keep message", "", Act::AmendKeepMessage),
@@ -170,6 +198,7 @@ pub fn palette(app: &App) -> Vec<Item> {
 fn commit_items(c: &str) -> Vec<Item> {
     let short: String = c.chars().take(7).collect();
     vec![
+        item(format!("New branch from {short}"), "", Act::NewBranchFrom(c.into())),
         item(format!("Cherry-pick {short} onto this branch"), "", Act::CherryPick(c.into())),
         item(format!("Revert {short}"), "", Act::Revert(c.into())),
         item(format!("Check out {short}"), "", Act::Checkout(c.into())),
@@ -188,11 +217,16 @@ pub fn context(app: &App) -> Vec<Item> {
             let what = if matches!(app.diff.at(), At::Hunk(_)) { "hunk" } else { "file" };
             match sec {
                 Section::Conflicts => v.push(item("Mark resolved", "s", Act::Stage)),
-                Section::Staged => v.push(item(format!("Unstage {what}"), "s", Act::Stage)),
+                Section::Staged => {
+                    v.push(item("Unstage hunk", "s", Act::Stage));
+                    v.push(item("Unstage file", "a", Act::StageFile));
+                }
                 Section::Changes => {
-                    v.push(item(format!("Stage {what}"), "s", Act::Stage));
+                    v.push(item("Stage hunk", "s", Act::Stage));
+                    v.push(item("Stage file", "a", Act::StageFile));
                     v.push(item(format!("Discard {what}"), "d", Act::Discard));
                 }
+                Section::Commit if what == "hunk" => v.push(item("Revert hunk in your files", "d", Act::Discard)),
                 Section::Commit => {}
             }
             if what == "hunk" {
@@ -209,11 +243,72 @@ pub fn context(app: &App) -> Vec<Item> {
     v
 }
 
+/// Worktrees of this repository: (path, branch or short commit).
+pub fn worktrees() -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    let (mut path, mut head) = (String::new(), String::new());
+    for l in git::git(&["worktree", "list", "--porcelain"])?.lines().chain([""]) {
+        if let Some(p) = l.strip_prefix("worktree ") {
+            path = p.into();
+        } else if let Some(h) = l.strip_prefix("HEAD ") {
+            head = h.chars().take(7).collect();
+        } else if let Some(b) = l.strip_prefix("branch ") {
+            head = b.trim_start_matches("refs/heads/").into();
+        } else if l.is_empty() && !path.is_empty() {
+            out.push((std::mem::take(&mut path), std::mem::take(&mut head)));
+        }
+    }
+    Ok(out)
+}
+
+/// Where a new worktree for `branch` goes: beside the main one, named
+/// <repo>-<branch>, e.g. ~/code/app-fix-login.
+pub fn worktree_path(branch: &str) -> Result<String> {
+    let main = worktrees()?.into_iter().next().map(|w| w.0).unwrap_or_default();
+    let main = std::path::Path::new(&main);
+    let name = format!("{}-{}", main.file_name().unwrap_or_default().to_string_lossy(), branch.replace('/', "-"));
+    let p = main.parent().unwrap_or(main).join(name);
+    if p.exists() {
+        bail!("{} already exists", p.display());
+    }
+    Ok(p.to_string_lossy().into_owned())
+}
+
+fn tilde(p: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match p.strip_prefix(&home) {
+        Some(r) if !home.is_empty() => format!("~{r}"),
+        _ => p.to_string(),
+    }
+}
+
+/// A checkpoint's prompt, short enough for the top line.
+fn checkpoint_name(c: &str) -> String {
+    let s = git::git(&["log", "-1", "--format=%s", c]).unwrap_or_default();
+    let s = s.trim();
+    if s.chars().count() > 50 { format!("{}…", s.chars().take(50).collect::<String>()) } else { s.to_string() }
+}
+
 fn lines(args: &[&str]) -> Result<Vec<String>> {
     Ok(git::git(args)?.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
 impl App {
+    /// The diff for checkpoint `c`: from it to the next checkpoint, or to
+    /// the files now when it is the newest.
+    pub fn checkpoint_args(&mut self, c: &str) -> Result<Vec<String>> {
+        let here = std::path::Path::new(".");
+        let all = crate::checkpoints::list(here);
+        let i = all.iter().position(|x| x.0 == c);
+        let next = match i {
+            Some(i) if i > 0 => all[i - 1].0.clone(),
+            _ => crate::checkpoints::snapshot(here)?,
+        };
+        let args = vec![c.to_string(), next];
+        self.labels.insert(args.clone(), format!("After prompt: {}", checkpoint_name(c)));
+        Ok(args)
+    }
+
     /// The commit shown, when the view is one commit.
     pub fn commit(&self) -> Option<String> {
         match self.args.as_slice() {
@@ -252,6 +347,9 @@ impl App {
             Act::Mode(v) => {
                 if v == View::Edit && self.editor.is_none() {
                     return Ok(());
+                }
+                if v != View::Edit {
+                    self.solo = false;
                 }
                 if self.view != View::Edit {
                     self.edit_from = self.view;
@@ -312,13 +410,18 @@ impl App {
                 self.view = self.edit_from;
                 return Ok(());
             }
+            // Files runs this in files_act; the other tabs make it beside what they show
+            Act::Create => {
+                self.start_input(InputKind::Create, String::new());
+                return Ok(());
+            }
             Act::GoToLine => {
                 self.start_input(InputKind::GoLine, String::new());
                 return Ok(());
             }
-            Act::Stage => {
+            Act::Stage | Act::StageFile => {
                 self.save_index("stage");
-                self.stage()?
+                self.stage(matches!(a, Act::StageFile))?
             }
             Act::Undo => self.git_undo()?,
             Act::Mark => {
@@ -336,26 +439,43 @@ impl App {
             }
             Act::Find => self.start_input(InputKind::Find, self.find_text.clone()),
             Act::Discard => {
-                let Some((f, h)) = self.diff.cursor_target() else { bail!("Put the cursor on a file or hunk first") };
+                // with lines selected (v), only those lines; in a commit or
+                // checkpoint, d takes the change back out of your files
+                let lines = self.diff.selected_changes();
+                let target = lines.as_ref().map(|(f, _)| (*f, None)).or_else(|| self.diff.cursor_target());
+                let Some((f, h)) = target else { bail!("Put the cursor on a file or hunk first") };
                 let file = &self.diff.files[f];
+                let revert = file.section == Section::Commit;
                 match file.section {
                     Section::Staged => bail!("This is staged: unstage it first with s"),
                     Section::Conflicts => bail!("To drop the whole merge, use Abort in the command palette (ctrl+p)"),
-                    Section::Commit => bail!("Discard works on your uncommitted changes"),
-                    Section::Changes => {}
+                    Section::Commit if h.is_none() && lines.is_none() => bail!("Put the cursor on a hunk to revert it, or select lines with v"),
+                    _ => {}
                 }
+                let verb = if revert { "Revert" } else { "Discard" };
                 if !confirmed {
-                    let what = if h.is_some() { "this hunk of" } else { "all changes to" };
-                    return ask(self, format!("Discard {what} {}?", file.path), a);
+                    let what = match (&lines, h) {
+                        (Some(_), _) => "the selected lines of",
+                        (None, Some(_)) => "this hunk of",
+                        (None, None) => "all changes to",
+                    };
+                    let place = if revert { " in your files" } else { "" };
+                    return ask(self, format!("{verb} {what} {}{place}?", file.path), a);
                 }
                 // keep the file as it was, so u can bring the changes back
                 let before = std::fs::read(&file.path).ok();
-                self.push_git_undo(GitUndo::Files(vec![(file.path.clone(), before)], "discard".into()));
+                self.push_git_undo(GitUndo::Files(vec![(file.path.clone(), before)], verb.to_lowercase()));
                 let file = &self.diff.files[f];
-                match (file.status, h) {
-                    ('?', _) => std::fs::remove_file(&file.path)?,
-                    (_, Some(h)) => git::apply(&file.patch(h), &["-R"])?,
-                    (_, None) => git::run(&["restore", "--", &file.path])?,
+                match (file.status, h, &lines) {
+                    (_, _, Some((_, sel))) => git::apply(&file.patch_lines(sel, true), &["-R"])?,
+                    ('?', _, None) => std::fs::remove_file(&file.path)?,
+                    (_, Some(h), None) => git::apply(&file.patch(h), &["-R"])?,
+                    (_, None, None) => git::run(&["restore", "--", &file.path])?,
+                }
+                self.diff.anchor = None;
+                self.diff.visual = false;
+                if revert {
+                    self.toast(format!("Reverted in {}; u undoes it", self.diff.files[f].path), false);
                 }
             }
             Act::StageAll => {
@@ -409,36 +529,149 @@ impl App {
                 }
             }
             Act::Branches => {
-                let mut items = vec![item("New branch", "B", Act::NewBranch)];
-                let fmt = "--format=%(HEAD)\t%(refname:short)\t%(committerdate:relative)";
+                let (mut items, mut remotes) = (vec![item("New branch", "", Act::NewBranch)], vec![]);
+                let open: std::collections::HashMap<String, String> = worktrees().unwrap_or_default().into_iter().map(|(p, b)| (b, p)).collect();
+                let fmt = "--format=%(HEAD)\t%(refname:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)\t%(refname)";
+                // local branches first, newest first, then remote ones
                 for l in lines(&["branch", "-a", "--sort=-committerdate", fmt])? {
-                    let mut p = l.split('\t');
-                    let (head, name, when) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+                    let p: Vec<&str> = l.split('\t').collect();
+                    let [head, name, when, track, full] = p[..] else { continue };
                     if name.ends_with("/HEAD") || name.is_empty() || name.starts_with('(') {
                         continue;
                     }
-                    let label = if head == "*" { format!("{name}  (current)") } else { name.to_string() };
-                    items.push(item(label, when, Act::Switch(name.into())).more(Act::BranchMenu(name.into())));
+                    let remote = full.starts_with("refs/remotes/");
+                    // ahead and behind its upstream, as ↑2 ↓1
+                    let track = track.replace("ahead ", "↑").replace("behind ", "↓").replace(", ", " ");
+                    let mut label = name.to_string();
+                    if head == "*" {
+                        label += "  (current)";
+                    } else if let Some(path) = open.get(name).filter(|p| **p != self.state.root) {
+                        label += &format!("  (in {})", tilde(path));
+                    }
+                    let hint = if track.is_empty() { when.to_string() } else { format!("{track}  {when}") };
+                    let it = item(label, hint, Act::Switch(name.into())).more(Act::BranchMenu(name.into()));
+                    if remote { remotes.push(it) } else { items.push(it) }
                 }
+                items.extend(remotes);
                 self.picker = Some(Picker::new("Branches", items).footer("Switch: enter | More: right"));
             }
-            Act::NewBranch => self.start_input(InputKind::NewBranch, String::new()),
-            Act::BranchMenu(b) => {
+            Act::NewBranch => self.start_input(InputKind::NewBranch { from: None }, String::new()),
+            Act::NewBranchFrom(c) => self.start_input(InputKind::NewBranch { from: Some(c) }, String::new()),
+            Act::RenameBranch(b) => self.start_input(InputKind::RenameBranch(b.clone()), b),
+            Act::PushBranch(b) => self.job("Pushing", "Pushed", &["push", "-u", "origin", &b]),
+            Act::DeleteRemoteBranch(ref b) => {
+                let Some((remote, name)) = b.split_once('/') else { bail!("{b} is not a remote branch") };
+                if !confirmed {
+                    return ask(self, format!("Delete {name} on {remote}? Others lose it too."), a.clone());
+                }
+                self.job("Deleting", "Deleted", &["push", remote, "--delete", name]);
+            }
+            Act::SwitchCarry(b) => {
+                // stash, switch, and put the changes back on the new branch
+                git::run(&["stash", "push", "-u", "-m", "kelp: carried to another branch"])?;
+                if let Err(e) = git::run(&["switch", &b]) {
+                    git::run(&["stash", "pop"])?;
+                    return Err(e);
+                }
+                self.job("Bringing your changes", &format!("Switched to {b} with your changes"), &["stash", "pop"]);
+            }
+            Act::Worktrees => {
+                let mut items = vec![item("New branch in a new worktree", "", Act::NewWorktree)];
+                for (path, branch) in worktrees()? {
+                    let here = path == self.state.root;
+                    let label = format!("{}{}", branch, if here { "  (open)" } else { "" });
+                    items.push(item(label, tilde(&path), Act::OpenWorktree(path.clone())).more(Act::WorktreeMenu(path)));
+                }
+                self.picker = Some(Picker::new("Worktrees", items).footer("Open: enter | More: right"));
+            }
+            Act::NewWorktree => self.start_input(InputKind::NewWorktree, String::new()),
+            Act::WorktreeFor(b) => {
+                // a remote branch like origin/x gets a local x that tracks it
+                let local = if b.contains('/') && git::run(&["show-ref", "-q", "--verify", &format!("refs/heads/{b}")]).is_err() {
+                    b.split_once('/').map_or(b.as_str(), |(_, l)| l).to_string()
+                } else {
+                    b.clone()
+                };
+                if let Some((path, _)) = worktrees()?.into_iter().find(|(_, br)| *br == local) {
+                    return self.run_act(Act::OpenWorktree(path), false);
+                }
+                let path = worktree_path(&local)?;
+                git::run(&["worktree", "add", &path, &local])?;
+                return self.run_act(Act::OpenWorktree(path), false);
+            }
+            Act::OpenWorktree(path) => {
+                self.browse.cd(path.clone().into());
+                self.view = View::Changes;
+                self.sync_repo(true)?;
+                self.toast(format!("Opened worktree {}", tilde(&path)), false);
+                return Ok(());
+            }
+            Act::WorktreeMenu(path) => {
                 let items = vec![
-                    item(format!("Switch to {b}"), "", Act::Switch(b.clone())),
-                    item(format!("Merge {b} into {}", self.state.branch), "", Act::Merge(b.clone())),
-                    item(format!("Rebase {} onto {b}", self.state.branch), "", Act::Rebase(b.clone())),
-                    item(format!("Compare {} with {b}", self.state.branch), "", Act::CompareBranch(b.clone())),
-                    item(format!("Delete {b}"), "", Act::DeleteBranch(b.clone(), false)),
-                    item(format!("Force delete {b}"), "", Act::DeleteBranch(b.clone(), true)),
+                    item("Open", "enter", Act::OpenWorktree(path.clone())),
+                    item("Remove", "", Act::RemoveWorktree(path.clone(), false)),
                 ];
+                self.picker = Some(Picker::new(tilde(&path), items));
+            }
+            Act::RemoveWorktree(ref path, force) => {
+                if *path == self.state.root {
+                    bail!("This worktree is open. Open another one first (W)");
+                }
+                if !confirmed {
+                    let q = if force { format!("Remove {} and lose its uncommitted changes?", tilde(path)) } else { format!("Remove worktree {}?", tilde(path)) };
+                    return ask(self, q, a.clone());
+                }
+                let mut args = vec!["worktree", "remove"];
+                if force {
+                    args.push("--force");
+                }
+                args.push(path);
+                if let Err(e) = git::run(&args) {
+                    if !force && format!("{e}").contains("modified or untracked") {
+                        return ask(self, format!("{} has uncommitted changes. Remove it anyway?", tilde(path)), Act::RemoveWorktree(path.clone(), true));
+                    }
+                    return Err(e);
+                }
+                self.toast(format!("Removed worktree {}", tilde(path)), false);
+            }
+            Act::BranchMenu(b) => {
+                let remote = git::run(&["show-ref", "-q", "--verify", &format!("refs/remotes/{b}")]).is_ok();
+                let cur = self.state.branch.clone();
+                let mut items = vec![
+                    item(format!("Switch to {b}"), "", Act::Switch(b.clone())),
+                    item("Open in its own worktree", "", Act::WorktreeFor(b.clone())),
+                    item(format!("New branch from {b}"), "", Act::NewBranchFrom(b.clone())),
+                    item(format!("Compare {cur} with {b}"), "", Act::CompareBranch(b.clone())),
+                    item(format!("Merge {b} into {cur}"), "", Act::Merge(b.clone())),
+                    item(format!("Rebase {cur} onto {b}"), "", Act::Rebase(b.clone())),
+                ];
+                if remote {
+                    items.push(item(format!("Delete {b} on the remote"), "", Act::DeleteRemoteBranch(b.clone())));
+                } else {
+                    items.extend([
+                        item(format!("Rename {b}"), "", Act::RenameBranch(b.clone())),
+                        item(format!("Push {b}"), "", Act::PushBranch(b.clone())),
+                        item(format!("Delete {b}"), "", Act::DeleteBranch(b.clone(), false)),
+                        item(format!("Force delete {b}"), "", Act::DeleteBranch(b.clone(), true)),
+                    ]);
+                }
                 self.picker = Some(Picker::new(b, items));
             }
             Act::Switch(b) => {
                 // a remote branch like origin/x switches to a local x that tracks it
                 let is_local = git::run(&["show-ref", "-q", "--verify", &format!("refs/heads/{b}")]).is_ok();
                 let local = if is_local { b.as_str() } else { b.split_once('/').map_or(b.as_str(), |(_, l)| l) };
-                git::run(&["switch", local])?;
+                if let Some((path, _)) = worktrees()?.into_iter().find(|(p, br)| br == local && *p != self.state.root) {
+                    // git refuses a branch that another worktree has; open that one
+                    return self.run_act(Act::OpenWorktree(path), false);
+                }
+                if let Err(e) = git::run(&["switch", local]) {
+                    if format!("{e}").contains("would be overwritten") {
+                        let q = format!("Your changes clash with {local}. Carry them over with a stash?");
+                        return ask(self, q, Act::SwitchCarry(local.to_string()));
+                    }
+                    return Err(e);
+                }
                 self.toast(format!("Switched to {local}"), false);
             }
             Act::Merge(b) => self.job("Merging", "Merged", &["merge", "--no-edit", &b]),
@@ -478,7 +711,10 @@ impl App {
                 git::run(&["reset", "-q", mode, c])?;
             }
             Act::Stash => {
-                git::run(&["stash", "push", "-u"])?;
+                // git exits 0 and prints this when there is nothing to stash
+                if git::git(&["stash", "push", "-u"])?.contains("No local changes to save") {
+                    bail!("Nothing to stash");
+                }
                 self.toast("Stashed your changes; Pop stash is in ?", false);
             }
             Act::StashPop => self.job("Popping stash", "Popped stash", &["stash", "pop"]),
@@ -507,6 +743,48 @@ impl App {
             }
             Act::StashRun(how, s) => self.job("Working", &format!("Stash {how}"), &["stash", how, &s]),
             Act::ShowStash(s) => self.navigate(vec![format!("{s}^"), s])?,
+            Act::Checkpoints => {
+                let here = std::path::Path::new(".");
+                let items: Vec<Item> = crate::checkpoints::list(here)
+                    .into_iter()
+                    .map(|(c, prompt, when)| item(prompt, when, Act::ShowCheckpoint(c.clone())).more(Act::CheckpointMenu(c)))
+                    .collect();
+                if items.is_empty() {
+                    bail!("No checkpoints yet. One is saved each time you send Claude Code a prompt in this repository");
+                }
+                self.picker = Some(Picker::new("Checkpoints: changes after each prompt", items).preview().footer("Show: enter | Restore: right"));
+                self.picker_from = Some(self.args.clone());
+            }
+            Act::NewCheckpoint => {
+                crate::checkpoints::create(std::path::Path::new("."), "Saved by hand")?;
+                self.toast("Saved a checkpoint; see them with K", false);
+            }
+            Act::CheckpointMenu(c) => {
+                let items = vec![
+                    item("Show changes after this prompt", "", Act::ShowCheckpoint(c.clone())),
+                    item("Show all changes since this prompt", "", Act::CheckpointSince(c.clone())),
+                    item("Restore files to before this prompt", "", Act::RestoreCheckpoint(c.clone())),
+                ];
+                self.picker = Some(Picker::new("Checkpoint", items));
+            }
+            Act::ShowCheckpoint(c) => {
+                let args = self.checkpoint_args(&c)?;
+                self.navigate(args)?;
+            }
+            Act::CheckpointSince(c) => {
+                let now = crate::checkpoints::snapshot(std::path::Path::new("."))?;
+                let args = vec![c.clone(), now];
+                self.labels.insert(args.clone(), format!("Since checkpoint: {}", checkpoint_name(&c)));
+                self.navigate(args)?;
+            }
+            Act::RestoreCheckpoint(ref c) => {
+                if !confirmed {
+                    return ask(self, "Restore files to this checkpoint? The files as they are now are saved as a checkpoint first".into(), a.clone());
+                }
+                crate::checkpoints::restore(std::path::Path::new("."), c)?;
+                self.browse.load();
+                self.toast("Restored the files; K lists the checkpoint saved before it", false);
+            }
             Act::Back => self.go(-1)?,
             Act::Forward => self.go(1)?,
             Act::WorkingTree => self.navigate(vec![])?,
@@ -582,11 +860,25 @@ impl App {
         Ok(())
     }
 
-    /// `s`: stage or unstage the hunk under the cursor, or the whole file
-    /// when the cursor is on its name. On a conflict it marks it resolved.
-    fn stage(&mut self) -> Result<()> {
+    /// `s`: stage or unstage the hunk under the cursor; `a`: the whole file.
+    /// On a conflict either marks it resolved.
+    fn stage(&mut self, whole_file: bool) -> Result<()> {
+        // with lines selected, s stages or unstages only those lines
+        if let (false, Some((f, sel))) = (whole_file, self.diff.selected_changes()) {
+            let file = &self.diff.files[f];
+            match file.section {
+                Section::Changes => git::apply(&file.patch_lines(&sel, false), &["--cached"])?,
+                Section::Staged => git::apply(&file.patch_lines(&sel, true), &["--cached", "-R"])?,
+                _ => bail!("Line staging works on staged or unstaged changes"),
+            }
+            self.diff.anchor = None;
+            self.diff.visual = false;
+            return Ok(());
+        }
         let Some((f, h)) = self.diff.cursor_target() else { bail!("Put the cursor on a file or hunk first") };
         let file = &self.diff.files[f];
+        // s works on one hunk; on a file name it takes the first, and a takes the file
+        let h = if whole_file { None } else { h.or((!file.hunks.is_empty()).then_some(0)) };
         let path = file.path.as_str();
         match (file.section, h) {
             (Section::Commit, _) => bail!("Staging works in the working tree: alt+home"),

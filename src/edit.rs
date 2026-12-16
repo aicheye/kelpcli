@@ -42,6 +42,11 @@ pub struct Editor {
     pub area: Rect,
     gutter: u16,
     dragging: bool,
+    /// whether the view keeps the cursor in sight; the wheel turns this
+    /// off, and the cursor moving turns it on again
+    follow: bool,
+    /// the cursor at the last draw, to see that it moved
+    seen: (usize, usize),
     last_click: Option<(std::time::Instant, u16, u16)>,
     /// undo steps, each a burst of typing or one other edit, as in desktop editors
     past: Vec<Snap>,
@@ -76,7 +81,8 @@ fn char_at(line: &str, x: usize) -> usize {
 
 impl Editor {
     pub fn open(path: PathBuf) -> Result<Self> {
-        let bytes = std::fs::read(&path)?;
+        // a file that does not exist yet opens empty and is made on save
+        let bytes = if path.exists() { std::fs::read(&path)? } else { vec![] };
         if bytes.contains(&0) {
             anyhow::bail!("{} is a binary file", path.display());
         }
@@ -111,6 +117,8 @@ impl Editor {
             area: Rect::default(),
             gutter: 0,
             dragging: false,
+            follow: true,
+            seen: (0, 0),
             last_click: None,
             past: vec![],
             future: vec![],
@@ -132,6 +140,9 @@ impl Editor {
         let mut text = self.ta.lines().join(nl);
         if self.final_newline {
             text.push_str(nl);
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&self.path, text)?;
         self.saved = self.ta.lines().to_vec();
@@ -177,8 +188,7 @@ impl Editor {
         let ((r1, c1), (r2, c2)) = self.ta.selection_range()?;
         let lines = self.ta.lines();
         let mut out = String::new();
-        for r in r1..=r2 {
-            let l = &lines[r];
+        for (r, l) in lines.iter().enumerate().take(r2 + 1).skip(r1) {
             let a = if r == r1 { c1 } else { 0 };
             let b = if r == r2 { c2 } else { l.chars().count() };
             out.extend(l.chars().skip(a).take(b.saturating_sub(a)));
@@ -422,8 +432,24 @@ impl Editor {
             (r, char_at(&me.ta.lines()[r], x))
         };
         match m.kind {
-            MouseEventKind::ScrollDown if inside => self.top = (self.top + 3).min(self.ta.lines().len().saturating_sub(1)),
-            MouseEventKind::ScrollUp if inside => self.top = self.top.saturating_sub(3),
+            MouseEventKind::ScrollDown if inside => {
+                // stop at the last line at the bottom of the view
+                let max = self.ta.lines().len().saturating_sub(a.height as usize);
+                self.top = (self.top + 3).min(max.max(self.top));
+                self.follow = false;
+            }
+            MouseEventKind::ScrollUp if inside => {
+                self.top = self.top.saturating_sub(3);
+                self.follow = false;
+            }
+            MouseEventKind::ScrollRight if inside => {
+                self.left += 6;
+                self.follow = false;
+            }
+            MouseEventKind::ScrollLeft if inside => {
+                self.left = self.left.saturating_sub(6);
+                self.follow = false;
+            }
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 let (r, c) = at(self);
                 let double = self.last_click.is_some_and(|(t, x, y)| x == m.column && y == m.row && t.elapsed().as_millis() < 400);
@@ -502,7 +528,11 @@ impl Editor {
         let ratatui_textarea::DataCursor(cr, cc) = self.ta.cursor();
         // keep the cursor in view, with a margin above and below
         let margin = (h / 6).min(3);
-        if !self.dragging {
+        if (cr, cc) != self.seen {
+            self.seen = (cr, cc);
+            self.follow = true;
+        }
+        if !self.dragging && self.follow {
             if cr < self.top + margin {
                 self.top = cr.saturating_sub(margin);
             } else if cr + margin >= self.top + h {
@@ -511,7 +541,8 @@ impl Editor {
         }
         self.top = self.top.min(n.saturating_sub(1));
         let ccol = col_of(&self.ta.lines()[cr], cc);
-        if ccol < self.left {
+        if !self.follow {
+        } else if ccol < self.left {
             self.left = ccol;
         } else if ccol >= self.left + w.max(1) {
             self.left = ccol + 1 - w.max(1);
@@ -575,8 +606,8 @@ impl Editor {
                     paint(buf, a, b, Style::new().bg(Color::Indexed(3)).fg(Color::Indexed(0)));
                 }
             }
-            if let Some(((r1, c1), (r2, c2))) = sel {
-                if r >= r1 && r <= r2 {
+            if let Some(((r1, c1), (r2, c2))) = sel
+                && r >= r1 && r <= r2 {
                     let a = if r == r1 { c1 } else { 0 };
                     let b = if r == r2 { c2 } else { line.chars().count() };
                     // a selected line break shows as one cell after the text
@@ -588,7 +619,6 @@ impl Editor {
                     }
                     paint(buf, a, b, Style::new().bg(SELECTION));
                 }
-            }
         }
         if n == 1 && lines[0].is_empty() {
             buf.set_string(area.x + self.gutter, area.y, "Empty file", style::chrome().add_modifier(Modifier::ITALIC));
@@ -635,4 +665,19 @@ fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
         return Some(vec![]);
     }
     Some(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    #[test]
+    fn ctrl_w_deletes_word() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::env::temp_dir().join("kelp-ctrlw.txt");
+        std::fs::write(&p, "hello world\n").unwrap();
+        let mut e = super::Editor::open(p).unwrap();
+        e.ta.move_cursor(ratatui_textarea::CursorMove::End);
+        e.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(e.ta.lines()[0], "hello ");
+    }
 }

@@ -128,11 +128,10 @@ impl Picker {
     /// Items that match the query, best first: letters in order, as in
     /// the quick open of desktop editors ("mnrs" finds main.rs).
     fn shown(&self) -> Vec<usize> {
-        if let Some((q, v)) = &*self.cache.borrow() {
-            if *q == self.query {
+        if let Some((q, v)) = &*self.cache.borrow()
+            && *q == self.query {
                 return v.clone();
             }
-        }
         let v: Vec<usize> = if self.query.is_empty() {
             (0..self.items.len()).filter(|&i| !self.items[i].search_only).collect()
         } else {

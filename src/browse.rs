@@ -72,6 +72,8 @@ pub struct Browse {
     pub parent_area: Rect,
     pub list_area: Rect,
     pub preview_area: Rect,
+    /// the two column borders, in thousandths of the width
+    pub borders: [u16; 2],
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -144,6 +146,7 @@ impl Browse {
             parent_area: Rect::default(),
             list_area: Rect::default(),
             preview_area: Rect::default(),
+            borders: [125, 625],
         };
         b.load();
         b
@@ -176,11 +179,10 @@ impl Browse {
         self.parent = self.cwd.parent().map(read_dir).unwrap_or_default();
         self.load_git();
         self.apply_filter();
-        if let Some(name) = keep {
-            if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+        if let Some(name) = keep
+            && let Some(i) = self.entries.iter().position(|e| e.name == name) {
                 self.sel = i;
             }
-        }
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.preview_for = None;
     }
@@ -432,13 +434,16 @@ impl Browse {
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        // yazi's widths: one eighth, half, three eighths
-        let pw = area.width / 8;
-        let lw = area.width / 2;
+        // yazi's widths to start: one eighth, half, three eighths
+        let at = |b: u16| (area.width as u32 * b as u32 / 1000) as u16;
+        // narrow windows drop the parent column, then the preview
+        let pw = if area.width < 80 { 0 } else { at(self.borders[0]) };
+        let lw = if area.width < 50 { area.width } else if area.width < 80 { area.width * 3 / 5 } else { at(self.borders[1]).saturating_sub(pw) };
         self.parent_area = Rect { width: pw, ..area };
-        self.list_area = Rect { x: area.x + pw + 1, width: lw.saturating_sub(1), ..area };
+        let gap = u16::from(pw > 0);
+        self.list_area = Rect { x: area.x + pw + gap, width: lw.saturating_sub(gap), ..area };
         self.preview_area = Rect { x: area.x + pw + lw + 1, width: area.width.saturating_sub(pw + lw + 1), ..area };
-        for x in [area.x + pw, area.x + pw + lw] {
+        for x in [area.x + pw, area.x + pw + lw].into_iter().filter(|&x| x > area.x && x < area.x + area.width) {
             for y in area.y..area.y + area.height {
                 buf[(x, y)].set_symbol("│").set_style(style::chrome());
             }

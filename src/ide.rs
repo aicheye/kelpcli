@@ -1,6 +1,6 @@
 //! Claude Code's IDE connection, as the VS Code extension offers it: a
 //! WebSocket server on localhost, found through ~/.claude/ide/<port>.lock.
-//! Claude Code then shows what is open and selected in cuvie, and reads it
+//! Claude Code then shows what is open and selected in kelp, and reads it
 //! through tools. Protocol notes: claudecode.nvim's PROTOCOL.md.
 use serde_json::{json, Value};
 use std::io::Read;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::Message;
 
-/// What cuvie shows now. Lines and characters count from 0; `end` is just
+/// What kelp shows now. Lines and characters count from 0; `end` is just
 /// past the last selected character.
 #[derive(Clone, Default, PartialEq)]
 pub struct Selection {
@@ -51,11 +51,35 @@ fn token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Port and token by folder, kept in ~/.cache/kelp/ide.json. A restarted
+/// kelp takes them again, so Claude Code's retries to the old address connect.
+fn saved() -> (PathBuf, Value) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let p = PathBuf::from(home).join(".cache/kelp/ide.json");
+    let v = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    (p, v)
+}
+
+fn listen(root: &str) -> Option<(TcpListener, String)> {
+    let (path, mut all) = saved();
+    let old = &all[root];
+    if let (Some(port), Some(tk)) = (old["port"].as_u64(), old["token"].as_str())
+        && let Ok(l) = TcpListener::bind(("127.0.0.1", port as u16)) {
+            return Some((l, tk.to_string()));
+        }
+    // first start here, or the old port is taken by another program
+    let l = TcpListener::bind("127.0.0.1:0").ok()?;
+    let tk = token();
+    all[root] = json!({"port": l.local_addr().ok()?.port(), "token": tk});
+    let _ = std::fs::create_dir_all(path.parent()?);
+    let _ = std::fs::write(&path, all.to_string());
+    Some((l, tk))
+}
+
 impl Ide {
     pub fn start(root: &str) -> Option<Ide> {
-        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let (listener, token) = listen(root)?;
         let port = listener.local_addr().ok()?.port();
-        let token = token();
         let shared = Arc::new(Mutex::new(Shared { root: root.into(), ..Default::default() }));
         let (tx, rx) = channel();
         let (sh, tk) = (shared.clone(), token.clone());
@@ -67,11 +91,11 @@ impl Ide {
         });
         let dir = PathBuf::from(std::env::var("HOME").ok()?).join(".claude/ide");
         std::fs::create_dir_all(&dir).ok()?;
-        // a cuvie that was killed leaves its lock file; remove those whose process is gone
+        // a kelp that was killed leaves its lock file; remove those whose process is gone
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let Ok(v) = std::fs::read_to_string(f.path()).map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default()) else { continue };
             let pid = v["pid"].as_u64().unwrap_or(0);
-            if v["ideName"] == "cuvie" && !PathBuf::from(format!("/proc/{pid}")).exists() {
+            if v["ideName"] == "kelp" && !PathBuf::from(format!("/proc/{pid}")).exists() {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -81,12 +105,12 @@ impl Ide {
     }
 
     /// The lock file names the folder Claude Code must be started in to see
-    /// cuvie, so it follows the repository open in cuvie.
+    /// kelp, so it follows the repository open in kelp.
     pub fn write_lock(&self, root: &str) {
         let lock = json!({
             "pid": std::process::id(),
             "workspaceFolders": [root],
-            "ideName": "cuvie",
+            "ideName": "kelp",
             "transport": "ws",
             "authToken": self.token,
         });
@@ -178,19 +202,17 @@ fn serve(stream: TcpStream, sh: Arc<Mutex<Shared>>, token: String, cmds: Sender<
         match ws.read() {
             Ok(Message::Text(t)) => {
                 // the selection sent at connect can come too early, so send it again once ready
-                if t.contains("\"notifications/initialized\"") {
-                    if let Some(sel) = &sh.lock().unwrap().selection {
+                if t.contains("\"notifications/initialized\"")
+                    && let Some(sel) = &sh.lock().unwrap().selection {
                         let note = json!({"jsonrpc": "2.0", "method": "selection_changed", "params": selection_json(sel)}).to_string();
                         if ws.send(Message::text(note)).is_err() {
                             return;
                         }
                     }
-                }
-                if let Some(reply) = handle(&t, &sh, &cmds) {
-                    if ws.send(Message::text(reply)).is_err() {
+                if let Some(reply) = handle(&t, &sh, &cmds)
+                    && ws.send(Message::text(reply)).is_err() {
                         return;
                     }
-                }
             }
             Ok(Message::Close(c)) => {
                 log("close", &format!("{c:?}"));
@@ -216,9 +238,9 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
 }
 
-/// With CUVIE_IDE_LOG set, every message goes to that file, to debug.
+/// With KELP_IDE_LOG set, every message goes to that file, to debug.
 fn log(dir: &str, msg: &str) {
-    if let Ok(p) = std::env::var("CUVIE_IDE_LOG") {
+    if let Ok(p) = std::env::var("KELP_IDE_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "{dir} {msg}");
@@ -244,17 +266,17 @@ fn handle_inner(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> O
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-03-26"),
             "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": "cuvie", "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": "kelp", "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("getCurrentSelection", "What is selected in cuvie, or the line under the cursor", json!({}), &[]),
-            tool("getLatestSelection", "The last selection in cuvie", json!({}), &[]),
-            tool("getOpenEditors", "The file open in cuvie's editor", json!({}), &[]),
-            tool("getWorkspaceFolders", "The repository open in cuvie", json!({}), &[]),
-            tool("getDiagnostics", "Problems in files; cuvie reports none", json!({"uri": {"type": "string"}}), &[]),
-            tool("checkDocumentDirty", "Whether a file has unsaved changes in cuvie", json!({"filePath": {"type": "string"}}), &["filePath"]),
-            tool("openFile", "Open a file in cuvie's editor", json!({"filePath": {"type": "string"}, "startText": {"type": "string"}}), &["filePath"]),
+            tool("getCurrentSelection", "What is selected in kelp, or the line under the cursor", json!({}), &[]),
+            tool("getLatestSelection", "The last selection in kelp", json!({}), &[]),
+            tool("getOpenEditors", "The file open in kelp's editor", json!({}), &[]),
+            tool("getWorkspaceFolders", "The repository open in kelp", json!({}), &[]),
+            tool("getDiagnostics", "Problems in files; kelp reports none", json!({"uri": {"type": "string"}}), &[]),
+            tool("checkDocumentDirty", "Whether a file has unsaved changes in kelp", json!({"filePath": {"type": "string"}}), &["filePath"]),
+            tool("openFile", "Open a file in kelp's editor", json!({"filePath": {"type": "string"}, "startText": {"type": "string"}}), &["filePath"]),
         ]}),
         "prompts/list" => json!({"prompts": []}),
         "resources/list" => json!({"resources": []}),
@@ -306,11 +328,27 @@ fn handle_inner(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> O
                     json!({"content": [{"type": "text", "text": format!("Opened file: {}", path.display())}]})
                 }
                 other => {
-                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("cuvie has no tool {other}")}}).to_string())
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("kelp has no tool {other}")}}).to_string())
                 }
             }
         }
         _ => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Unknown method {method}")}}).to_string()),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn restart_reuses_port_and_token() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("kelp-ide-test-{}", std::process::id()));
+        unsafe { std::env::set_var("HOME", &home) };
+        let (l, t) = super::listen("/repo").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let (l2, t2) = super::listen("/repo").unwrap();
+        assert_eq!((port, t), (l2.local_addr().unwrap().port(), t2));
+        let _ = std::fs::remove_dir_all(home);
+    }
 }

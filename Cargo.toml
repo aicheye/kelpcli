@@ -1,7 +1,11 @@
 [package]
-name = "cuvie"
+name = "kelpcli"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "kelp"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -15,7 +19,7 @@ ratatui-image = { version = "12.0.0", default-features = false, features = ["ima
 ratatui-textarea = { version = "0.9.5", features = ["search"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 similar = "3.3.0"
 syntect = "5.3.0"
 terminal-colorsaurus = "1.0.3"
