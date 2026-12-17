@@ -38,29 +38,67 @@ Tabs: `1` Files, `2` Changes. Press `?` for every key.
 | `s` / `a` | stage or unstage the hunk / the file |
 | `v` | select lines; then `s` stages and `d` discards only those lines |
 | `d` in a commit or checkpoint | revert that hunk (or the selected lines) in your files |
-| `u` | undo the last stage, discard, revert, note delete or stash drop |
+| `ctrl+z` | undo, on every tab: a stage, discard, revert, restore, note delete, stash drop, file move or edit (`u` works too) |
 | `c` | add a note on a line |
 | `K` | checkpoints |
+| `H` | history of the file or folder under the cursor, on any tab |
+| `b` | in the editor, after `esc`: who last changed each line |
 | `C` `P` `U` | commit (or continue a merge or rebase), push, pull |
 | `←` `→` | fold a file you have read, or open it; a folded file opens again when it changes |
 
 The editor opens ready to type: `ctrl+s` saves, `ctrl+z` undoes, `ctrl+f`
 finds. `esc` stops typing, so the keys above work in the editor too. Then
-`enter` types again, `q` closes the file and `esc` goes back with the file
-still open.
+`enter` types again, `x` closes the file and `esc` goes back with the file
+still open. `q` quits kelp, as on the other tabs.
+
+A bar left of a line marks it as added (green) or changed (yellow) and not
+staged yet, and a red foot under a line marks lines removed after it. The
+status bar counts them for the file you are in ("1 line added  2 changed
+2 removed"); an edited line counts once, as changed. The scrollbar on the right shows the same
+marks for the whole file. The preview in Files has both too.
+
+Every list and view that is longer than its window has a scrollbar on its
+right edge: click or drag it to go there. The git pane and a file's history read 50 commits, and
+older ones only when you scroll to the end of the list. While older ones
+are left, the list ends in "… scroll for older commits"; a click on that row
+reads them too.
+
+After `esc`, `b` shows who last changed each line and how long ago, and the
+commit of the cursor's line after it. `b` hides it again, and so does
+typing. While it is shown, `H` opens the history on the cursor line's commit.
+
+`H` lists the commits that changed a file or a folder in the pane on the
+left, through renames, each with the lines it added and removed. Changes you
+have not committed are the first row. The diff shows the commit you are on
+as you move. `enter` moves the keys
+into the diff, `tab` returns to the list and `esc` goes back to where you
+were. `→` on a commit offers the file's changes since that commit, and
+restoring the file as it was in it (`ctrl+z` undoes the restore).
+
+Drag the line between two columns to resize them: in Files, right of the git
+pane, and between the old and new sides of a diff. The line turns bold under
+the mouse, and the widths are kept for the next run.
 
 The pane on the left of Changes lists the staged and changed files with
-their added and removed lines, your stashes, and the newest commits. A yellow
-`●` is a commit that is not pushed. `tab` moves the keys there: `enter` opens
-a stash or a commit, `→` lists what you can do with it.
+their added and removed lines, your stashes, and the newest commits under
+three headings: "To pull" (`↓`, on the remote and not here yet), "Not pushed"
+(`↑`) and "Commits". `tab` moves the keys there: `enter` opens a stash or a
+commit, `→` lists what you can do with it. While a commit is open, its whole
+message is under the list.
+
+Colours: green is added, red is removed, yellow is changed or not pushed,
+cyan comes from the remote, magenta is stashed. Staged has a `✓` and no
+colour. The counts at the bottom right are files, of the repository the
+folder in Files is in; in the editor they are the lines of the open file.
+
+With the mouse, anything a click acts on gets a lighter background under the
+pointer, and small buttons (`+`, `▾`) swap their colours.
 
 These are in the list under `?` (type a few letters, then enter) and have no
 key yet:
 
 - **Search in all files**: every line that holds a text, tracked or not.
   Enter opens the file on the match; searching again returns to the same row.
-- **History of this file**: the commits that changed the file under the
-  cursor, each shown as that file's diff. It follows renames.
 - **Hide or show whitespace changes**: leaves out changes that are only
   spaces or tabs, for a file that was re-indented. Hunks cannot be staged
   while they are hidden; `a` still stages the file.
@@ -71,8 +109,11 @@ Each of these goes through the prompt and stop hooks, so it works the same in
 every agent.
 
 - **Checkpoints.** Each prompt saves the working tree, untracked files
-  included, before the agent starts. `K` lists them: open one to see what that
-  prompt changed, or restore it. Kelp stores them under
+  included, before the agent starts. `K` lists them: `enter` shows what that
+  prompt changed, `→` restores the files to before it. "Rewind" in the list
+  under `?` restores to before the last prompt in one step. `ctrl+z` takes a
+  restore back. The files as they were are also saved as the checkpoint
+  "Your files before the last restore". Kelp stores them under
   `refs/worktree/kelp/checkpoints` and doesn't touch your index, branch or
   stash. Untracked files over 50 MB are left out, and only the newest 200
   checkpoints are kept.

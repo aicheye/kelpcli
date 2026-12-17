@@ -47,6 +47,10 @@ pub enum Act {
     Checkpoints,
     NewCheckpoint,
     NewBranchFrom(String),
+    /// writes a file as it was in a commit over the one in the working tree: commit, path then, path now
+    RestoreFile(String, String, String),
+    /// what changed from a commit to the working tree, in these paths
+    SinceCommit(String, Vec<String>),
     RenameBranch(String),
     PushBranch(String),
     DeleteRemoteBranch(String),
@@ -67,6 +71,8 @@ pub enum Act {
     /// everything that changed since this checkpoint
     CheckpointSince(String),
     RestoreCheckpoint(String),
+    /// puts the files back as they were when the last prompt was sent
+    Rewind,
     Back,
     Forward,
     WorkingTree,
@@ -121,8 +127,8 @@ pub enum Act {
     ToggleSpace,
     /// the commits that changed the file under the cursor
     FileLog,
-    /// one file's changes in a commit: the commit, and the file's path then
-    ShowCommitFile(String, String),
+    /// in the editor: shows or hides who last changed each line
+    Blame,
     /// asks for text and lists the lines in all files that hold it
     Search,
     /// opens a search result: file, line, and its row in the list
@@ -141,9 +147,10 @@ pub fn palette(app: &App) -> Vec<Item> {
         View::Files => v.extend(crate::files::palette_items()),
         View::Edit => v.extend([
             item("Save", "ctrl+s", Act::Save),
-            item("Close file", "esc q", Act::CloseEditor),
+            item("Close file", "esc x", Act::CloseEditor),
             item("Find", "ctrl+f", Act::Find),
             item("Go to line", "ctrl+g", Act::GoToLine),
+            item("Blame: who last changed each line", "esc b", Act::Blame),
             item("New file or folder (end with /)", "", Act::Create),
         ]),
         View::Changes => {
@@ -158,7 +165,7 @@ pub fn palette(app: &App) -> Vec<Item> {
                 item("Stage or unstage hunk", "s", Act::Stage),
                 item("Stage or unstage whole file", "a", Act::StageFile),
                 item("Discard changes", "d", Act::Discard),
-                item("Undo last stage or discard", "u", Act::Undo),
+                item("Undo last stage, discard or restore", "ctrl+z", Act::Undo),
                 item("Add note", "c", Act::Note),
                 item("Open in editor", "e", Act::Edit),
                 item("Find in the diff", "/", Act::Find),
@@ -198,12 +205,13 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Worktrees", "W", Act::Worktrees),
             item("New branch in a new worktree", "", Act::NewWorktree),
             item("Log", "L", Act::Log),
-            item("History of this file", "", Act::FileLog),
+            item("History of this file", "H", Act::FileLog),
             item("Stash changes", "S", Act::Stash),
             item("Pop stash", "", Act::StashPop),
             item("Stashes", "", Act::Stashes),
             item("Checkpoints (one per agent prompt)", "K", Act::Checkpoints),
             item("Notes", "", Act::Notes),
+            item("Rewind: restore files to before the last prompt", "", Act::Rewind),
             item("Save a checkpoint now", "", Act::NewCheckpoint),
             item("Commit in editor", "", Act::CommitInEditor),
             item("Amend last commit", "", Act::Amend),
@@ -227,7 +235,7 @@ pub fn palette(app: &App) -> Vec<Item> {
     v
 }
 
-fn commit_items(c: &str) -> Vec<Item> {
+pub fn commit_items(c: &str) -> Vec<Item> {
     let short: String = c.chars().take(7).collect();
     vec![
         item(format!("New branch from {short}"), "", Act::NewBranchFrom(c.into())),
@@ -273,6 +281,17 @@ pub fn context(app: &App) -> Vec<Item> {
     }
     v.push(item("All keys", "?", Act::Palette));
     v
+}
+
+/// The commit that the diff `args` shows, whole or one file of it.
+pub fn commit_in(args: &[String]) -> Option<String> {
+    // "-- path" limits the diff to a file
+    let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+    match args {
+        [one] => one.strip_suffix("^!").map(String::from),
+        [a, b] if a == git::EMPTY_TREE => Some(b.clone()),
+        _ => None,
+    }
 }
 
 /// Worktrees of this repository: (path, branch or short commit).
@@ -343,11 +362,7 @@ impl App {
 
     /// The commit shown, when the view is one commit.
     pub fn commit(&self) -> Option<String> {
-        match self.args.as_slice() {
-            [one] => one.strip_suffix("^!").map(String::from),
-            [a, b] if a == git::EMPTY_TREE => Some(b.clone()),
-            _ => None,
-        }
+        commit_in(&self.args)
     }
 
     /// Starts a background git command. `done` is the message prefix on success.
@@ -558,7 +573,7 @@ impl App {
                 self.diff.anchor = None;
                 self.diff.visual = false;
                 let done = if revert { "Reverted in" } else { "Discarded changes to" };
-                self.toast(format!("{done} {}; u undoes it", self.diff.files[f].path), false);
+                self.toast(format!("{done} {}; ctrl+z undoes it", self.diff.files[f].path), false);
             }
             Act::StageAll => {
                 self.save_index("stage all");
@@ -807,31 +822,76 @@ impl App {
                 let hide = !git::HIDE_SPACE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                 self.toast(if hide { "Changes that are only spaces or tabs are hidden" } else { "Whitespace changes are shown again" }, false);
             }
+            Act::Blame => {
+                let Some(e) = self.editor.as_mut().filter(|_| self.view == View::Edit) else { bail!("Open a file in the editor first") };
+                // blame is for reading: the keys stop typing, so b hides it again
+                if e.toggle_blame()? {
+                    e.typing = false;
+                }
+                return Ok(());
+            }
             Act::FileLog => {
-                let Some(path) = self.ide_selection().map(|s| s.path) else { bail!("Put the cursor on a file first") };
+                // in the git pane the file is the selected row's
+                if self.view == View::Changes && self.focus == crate::Focus::Git {
+                    self.git_target();
+                }
+                // in Files a folder has a history too: the commits that changed anything in it
+                let picked = match (self.view, self.browse.selected()) {
+                    (View::Files, Some(e)) => Some((e.path.to_string_lossy().into_owned(), e.dir)),
+                    _ => self.ide_selection().map(|s| (s.path, false)),
+                };
+                let Some((path, dir)) = picked else { bail!("Put the cursor on a file first") };
                 let Some(rel) = path.strip_prefix(&format!("{}/", self.state.root)).map(String::from) else { bail!("{path} is not in this repository") };
-                // --follow goes on past a rename, and --name-only gives the file's path in each commit
-                let out = git::git(&["log", "-300", "--follow", "--name-only", "--format=%x01%H%x09%h  %s%x09%an, %ar", "--", &rel])?;
-                let items: Vec<Item> = out
-                    .split('\x01')
-                    .filter_map(|c| {
-                        let mut lines = c.lines();
-                        let mut p = lines.next()?.split('\t');
-                        let (h, s, who) = (p.next()?, p.next()?, p.next().unwrap_or(""));
-                        let then = lines.find(|l| !l.is_empty()).unwrap_or(&rel);
-                        Some(item(s, who, Act::ShowCommitFile(h.into(), then.into())).more(Act::CommitMenu(h.into())))
-                    })
-                    .collect();
-                if items.is_empty() {
+                // with the blame shown, the history opens on the commit that last changed the cursor's line,
+                // which may be an old one: more is read at once to find it
+                let at = self.editor.as_ref().filter(|_| self.view == View::Edit).and_then(|e| e.blame_at_cursor()).map(|b| b.hash.clone());
+                let first_page = if at.is_some() { 300 } else { 50 };
+                let mut commits = git::file_log(&rel, dir, self.state.remote, 0, first_page);
+                let more = commits.len() == first_page;
+                if commits.is_empty() {
                     bail!("{rel} is in no commit yet");
                 }
-                let name = rel.rsplit('/').next().unwrap_or(&rel);
-                self.picker = Some(Picker::new(format!("History of {name}"), items).preview().footer("Open: enter | More: right"));
-                self.picker_from = Some(self.args.clone());
+                // what is not committed yet comes first, so the list runs from now back
+                commits.splice(0..0, git::uncommitted(&rel));
+                let first = commits.iter().find(|c| Some(&c.hash) == at.as_ref()).unwrap_or(&commits[0]).clone();
+                // the commits are listed in the git pane; the keys go there, and the diff follows them
+                self.file_log = Some(crate::FileLog { more, rel, dir, commits, from: self.view, base: 0 });
+                self.sidebar = true;
+                self.focus = crate::Focus::Git;
+                let args = self.commit_file_args(&first);
+                self.navigate(args)?;
+                if let Some(log) = self.file_log.as_mut() {
+                    log.base = self.hpos;
+                }
+                self.git_key = Some((self.git_sel, crate::changes::GitKey::Commit(first.hash)));
+                return Ok(());
             }
-            Act::ShowCommitFile(c, path) => {
-                let args = self.commit_file_args(&c, &path);
-                self.navigate(args)?
+            Act::SinceCommit(c, paths) => {
+                let short: String = c.chars().take(7).collect();
+                let mut args = vec![c, "--".to_string()];
+                args.extend(paths);
+                self.labels.insert(args.clone(), format!("Since {short}: {}", args.last().cloned().unwrap_or_default()));
+                self.navigate(args)?;
+                self.focus = crate::Focus::Diff;
+                return Ok(());
+            }
+            Act::RestoreFile(ref c, ref then, ref now) => {
+                let short: String = c.chars().take(7).collect();
+                if !confirmed {
+                    return ask(self, format!("Replace {now} with its version from {short}? ctrl+z brings this one back"), a.clone());
+                }
+                let old = std::process::Command::new("git").args(["show", &format!("{c}:{then}")]).output()?;
+                if !old.status.success() {
+                    bail!("{then} is not in {short}");
+                }
+                // keep the file as it is, so u can bring it back
+                self.push_git_undo(GitUndo::Files(vec![(now.clone(), Kept::read(now))], "restore".into()));
+                // the file may be gone, and its folder with it
+                if let Some(dir) = std::path::Path::new(now).parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(now, old.stdout)?;
+                self.toast(format!("{now} is as it was in {short}. ctrl+z undoes this"), false);
             }
             Act::ShowCommit(c) => self.navigate(git::commit_args(&c))?,
             Act::CommitMenu(c) => {
@@ -887,7 +947,7 @@ impl App {
                 let name = git::git(&["log", "-1", "--format=%gs", "-g", s])?.trim().to_string();
                 git::run(&["stash", "drop", s])?;
                 self.push_git_undo(GitUndo::Stash(hash, name));
-                self.toast("Dropped the stash; u brings it back", false);
+                self.toast("Dropped the stash; ctrl+z brings it back", false);
             }
             Act::StashRun(how, s) => self.job("Working", &format!("Stash {how}"), &["stash", how, &s]),
             Act::ShowStash(s) => self.navigate(vec![format!("{s}^"), s])?,
@@ -900,7 +960,7 @@ impl App {
                 if items.is_empty() {
                     bail!("No checkpoints yet. One is saved each time you send Claude Code a prompt in this repository");
                 }
-                self.picker = Some(Picker::new("Checkpoints: changes after each prompt", items).preview().footer("Show: enter | Restore: right"));
+                self.picker = Some(Picker::new("Checkpoints: changes after each prompt", items).preview().footer("enter: what it changed | →: restore files to before it"));
                 self.picker_from = Some(self.args.clone());
             }
             Act::NewCheckpoint => {
@@ -925,15 +985,41 @@ impl App {
                 self.labels.insert(args.clone(), format!("Since checkpoint: {}", checkpoint_name(&c)));
                 self.navigate(args)?;
             }
+            Act::Rewind => {
+                // the newest checkpoint is the files as they were when the last prompt was sent
+                let Some((c, ..)) = crate::checkpoints::list(std::path::Path::new(".")).into_iter().next() else {
+                    bail!("No checkpoints yet. One is saved each time you send an agent a prompt in this repository");
+                };
+                return self.run_act(Act::RestoreCheckpoint(c), false);
+            }
             Act::RestoreCheckpoint(ref c) => {
                 if !confirmed {
-                    return ask(self, "Restore files to before this prompt? Current files are saved first".into(), a.clone());
+                    return ask(self, format!("Restore files to before \"{}\"? Current files are saved first", checkpoint_name(c)), a.clone());
                 }
-                crate::checkpoints::restore(std::path::Path::new("."), c)?;
+                let saved = crate::checkpoints::restore(std::path::Path::new("."), c)?;
+                self.push_git_undo(GitUndo::Checkpoint(saved));
                 self.browse.load();
-                self.toast("Restored the files; K lists the checkpoint saved before it", false);
+                self.toast("Restored the files. ctrl+z brings them back", false);
             }
-            Act::Back => self.go(-1)?,
+            Act::Back => {
+                // in a file's history, back goes one level at a time: from a comparison
+                // to the commit, from the diff to the list, from the list out
+                let log = self.file_log.as_ref().map(|l| (l.from, l.base));
+                let deeper = log.is_some_and(|(_, base)| self.hpos > base);
+                if log.is_some() && !deeper && self.view == View::Changes && self.focus == crate::Focus::Diff {
+                    self.focus = crate::Focus::Git;
+                    return Ok(());
+                }
+                self.go(-1)?;
+                if self.file_log.is_some() {
+                    // the diff shows the commit selected in the list again
+                    self.focus = crate::Focus::Git;
+                    self.pane_preview = true;
+                } else if let Some((v, _)) = log.filter(|(v, _)| *v != View::Edit || self.editor.is_some()) {
+                    // out of the history: the tab it was opened from
+                    self.view = v;
+                }
+            }
             Act::Forward => self.go(1)?,
             Act::WorkingTree => self.navigate(vec![])?,
             Act::Edit if self.view == View::Files => {
@@ -990,7 +1076,7 @@ impl App {
                     let what = if gone.len() > 1 { "Deleted the note and its replies" } else { "Deleted the note" };
                     self.push_git_undo(GitUndo::Notes(gone));
                     self.diff.set_notes(self.store.notes.clone());
-                    self.toast(format!("{what}; u brings it back"), false);
+                    self.toast(format!("{what}; ctrl+z brings it back"), false);
                 }
                 return Ok(());
             }
@@ -1160,15 +1246,29 @@ pub enum GitUndo {
     Notes(Vec<crate::notes::Note>),
     /// a dropped stash: its commit and its name in the list
     Stash(String, String),
+    /// the checkpoint of the files as they were before a restore
+    Checkpoint(String),
 }
 
 impl App {
     /// The diff of one file in commit `c`, with its name for the top bar.
-    pub fn commit_file_args(&mut self, c: &str, path: &str) -> Vec<String> {
-        let mut args = git::commit_args(c);
-        args.extend(["--".to_string(), path.to_string()]);
-        let name = git::git(&["log", "-1", "--format=%h %s", c]).map_or(c.to_string(), |s| s.trim().to_string());
-        self.labels.insert(args.clone(), format!("{name}  ({path})"));
+    pub fn commit_file_args(&mut self, c: &git::Commit) -> Vec<String> {
+        // no hash: what is not committed, as the changes since the last commit
+        if c.hash.is_empty() {
+            let args = vec!["HEAD".to_string(), "--".to_string(), c.path.clone()];
+            self.labels.insert(args.clone(), format!("Uncommitted changes: {}", c.path));
+            return args;
+        }
+        let mut args = git::commit_args(&c.hash);
+        args.push("--".to_string());
+        // with both names the commit that renamed the file shows a rename, not a new file
+        args.extend(c.old.clone());
+        args.push(c.path.clone());
+        let c = c.hash.as_str();
+        // the pane lists the subject and the age; the top bar adds who and the date,
+        // before the subject, which is what a narrow window cuts
+        let name = git::git(&["log", "-1", "--format=%h  %an, %ad  %s", "--date=short", c]).map_or(c.to_string(), |s| s.trim().to_string());
+        self.labels.insert(args.clone(), name);
         args
     }
 
@@ -1213,6 +1313,11 @@ impl App {
             GitUndo::Stash(hash, name) => {
                 git::run(&["stash", "store", "-m", &name, &hash])?;
                 "dropping the stash".into()
+            }
+            GitUndo::Checkpoint(c) => {
+                crate::checkpoints::restore(std::path::Path::new("."), &c)?;
+                self.browse.load();
+                "the restore: your files are back".into()
             }
         };
         self.toast(format!("Undid {what}"), false);

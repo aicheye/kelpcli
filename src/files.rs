@@ -20,7 +20,7 @@ pub fn palette_items() -> Vec<Item> {
         item("Cut", "x", Act::Cut),
         item("Paste", "p", Act::Paste),
         item("Move to trash", "d", Act::Trash),
-        item("Undo last file change", "u", Act::Undo),
+        item("Undo last file change", "ctrl+z", Act::Undo),
         item("Stage or unstage", "s", Act::StageFile),
         item("Edit", "e", Act::Edit),
         item("New file or folder (end with /)", "a", Act::Create),
@@ -139,20 +139,47 @@ impl App {
         let b = &self.browse;
         let inside = |r: ratatui::layout::Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         let (list, parent, preview) = (b.list_area, b.parent_area, b.preview_area);
-        // borders move only in the three-column layout of wide windows
-        let wide = parent.width > 0 && preview.width > 0;
-        let border = [parent.x + parent.width, preview.x.saturating_sub(1)].iter().position(|&x| wide && x == m.column);
+        // the bar left of the list is there with three columns, the bar right of it whenever there is a preview
+        let bars = [(parent.width > 0).then_some(parent.x + parent.width), (preview.width > 0).then(|| preview.x.saturating_sub(1))];
+        let border = bars.iter().position(|&x| x == Some(m.column)).filter(|_| m.row >= list.y && m.row < list.y + list.height);
+        // the scrollbars: a press or a drag puts that part in the middle
+        let on_bar = preview.width > 2 && m.column == preview.x + preview.width - 1 && inside(preview);
+        let on_list_bar = list.width > 1 && m.column == list.x + list.width - 1 && inside(list);
+        let press = matches!(m.kind, MouseEventKind::Down(_)) && matches!(self.drag, Drag::None);
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) if border.is_some() => self.drag = Drag::Files(border.unwrap_or(0)),
+            MouseEventKind::Moved => self.browse.hot_border = border,
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if self.browse.preview_len().is_some() && (matches!(self.drag, Drag::Preview) || (on_bar && press)) =>
+            {
+                self.drag = Drag::Preview;
+                let n = self.browse.preview_len().unwrap_or(0);
+                self.browse.preview_scroll = crate::style::scrollbar_top(m.row.saturating_sub(preview.y) as usize, preview.height as usize, n);
+            }
+            // the list keeps its selection in view, so its scrollbar moves the selection
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) if matches!(self.drag, Drag::FilesList) || (on_list_bar && press) => {
+                self.drag = Drag::FilesList;
+                let (h, n) = (list.height.max(1) as usize, self.browse.entries.len());
+                let y = (m.row.saturating_sub(list.y) as usize).min(h - 1);
+                self.browse.sel = (y * n.max(h) / h).min(n.saturating_sub(1));
+            }
+            MouseEventKind::Down(MouseButton::Left) if border.is_some() => {
+                self.drag = Drag::Files(border.unwrap_or(0));
+                self.browse.hot_border = border;
+            }
             MouseEventKind::Drag(MouseButton::Left) if matches!(self.drag, Drag::Files(_)) => {
                 let Drag::Files(i) = self.drag else { return Ok(()) };
-                let area = parent.width + list.width + preview.width + 2;
-                let at = (m.column.saturating_sub(parent.x) as u32 * 1000 / area.max(1) as u32) as u16;
+                // rounded up, so the bar is on the mouse's column
+                let total = (preview.x + preview.width).saturating_sub(parent.x).max(1) as u32;
+                let at = (m.column.saturating_sub(parent.x) as u32 * 1000).div_ceil(total) as u16;
                 let b = &mut self.browse.borders;
                 // each column keeps at least a twentieth of the width
-                b[i] = if i == 0 { at.clamp(0, b[1] - 50) } else { at.clamp(b[0] + 50, 950) };
+                let least = if parent.width > 0 { b[0] + 50 } else { 150 };
+                b[i] = if i == 0 { at.clamp(0, b[1] - 50) } else { at.clamp(least, 950) };
             }
-            MouseEventKind::Up(_) => self.drag = Drag::None,
+            MouseEventKind::Up(_) => {
+                self.drag = Drag::None;
+                self.browse.hot_border = border;
+            }
             MouseEventKind::ScrollDown if inside(preview) => self.browse.preview_scroll += 3,
             MouseEventKind::ScrollUp if inside(preview) => self.browse.preview_scroll = self.browse.preview_scroll.saturating_sub(3),
             MouseEventKind::ScrollDown => self.browse.move_sel(3),
@@ -198,7 +225,7 @@ impl App {
                 let Some(e) = sel else { return Ok(()) };
                 if e.dir {
                     self.browse.cd(e.path);
-                } else if matches!(self.browse.preview, Preview::Text(_)) || e.size == 0 {
+                } else if matches!(self.browse.preview, Preview::Text(_) | Preview::File { .. }) || e.size == 0 {
                     return self.run_act(Act::EditFile(e.path, 1), false);
                 } else {
                     self.open_system(&e.path)?;
@@ -231,7 +258,7 @@ impl App {
                 trash::delete_all(&paths)?;
                 self.browse.marked.clear();
                 self.push_undo(Undo::Trashed(paths.clone()));
-                self.toast(format!("Moved {} to the trash; u undoes it", plural(paths.len())), false);
+                self.toast(format!("Moved {} to the trash; ctrl+z undoes it", plural(paths.len())), false);
                 self.browse.load();
             }
             Act::Copy | Act::Cut => {

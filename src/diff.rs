@@ -686,6 +686,16 @@ impl Diff {
             }
     }
 
+    /// How many rows the diff has, shown or not.
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether row `i` is a file's name: a click on its arrow folds the file.
+    pub fn is_file_row(&self, i: usize) -> bool {
+        matches!(self.rows.get(i), Some(Row::File(_)))
+    }
+
     pub fn select_row(&mut self, row: u16) {
         let i = self.scroll + row as usize;
         if i < self.rows.len() {
@@ -756,7 +766,7 @@ impl Diff {
         buf.set_style(r, st);
         let status = Span::styled(format!("{} ", file.status), Style::new().fg(style::status(file.status)));
         let (label, label_style) = match file.section {
-            Section::Staged => ("  ✓ staged", Style::new().fg(style::ADD)),
+            Section::Staged => ("  ✓ staged", style::focus()),
             Section::Conflicts => ("  conflict", Style::new().fg(style::DEL)),
             _ => ("", style::chrome()),
         };
@@ -973,7 +983,7 @@ impl Diff {
                 Row::Section(sec, n) => {
                     // staged files will be committed; a full-width rule marks the split
                     let (title, what, color) = match sec {
-                        Section::Staged => ("Staged", "will be committed", style::ADD),
+                        Section::Staged => ("Staged", "will be committed", ratatui::style::Color::Reset),
                         Section::Conflicts => ("Conflicts", "fix these first", style::DEL),
                         _ => ("Changes", "not staged", style::MOD),
                     };
@@ -1211,7 +1221,7 @@ mod tests {
 
     fn diff(text: &str) -> Diff {
         let c = ratatui::style::Color::Reset;
-        let mut d = Diff::new(crate::git::parse(text, Section::Changes), Tints { add: c, del: c, add_strong: c, del_strong: c, dark: true });
+        let mut d = Diff::new(crate::git::parse(text, Section::Changes), Tints { add: c, del: c, add_strong: c, del_strong: c, dark: true, hover: c });
         d.height = 30;
         d
     }

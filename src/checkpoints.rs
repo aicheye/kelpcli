@@ -132,9 +132,9 @@ pub fn list(dir: &Path) -> Vec<(String, String, String)> {
 
 /// Makes the files in `dir` match checkpoint `c`, after saving the files
 /// as they are now as another checkpoint, so the restore can be undone.
-/// The index and the branch stay as they are.
-pub fn restore(dir: &Path, c: &str) -> Result<()> {
-    create(dir, "Before restoring a checkpoint")?;
+/// The index and the branch stay as they are. Returns that checkpoint.
+pub fn restore(dir: &Path, c: &str) -> Result<String> {
+    let saved = create(dir, "Your files before the last restore")?;
     let want: std::collections::HashSet<String> = git(dir, None, &["ls-tree", "-r", "-z", "--name-only", c])?.split('\0').map(String::from).collect();
     // files here now that the checkpoint did not have, untracked ones included
     let tmp = PathBuf::from(git(dir, None, &["rev-parse", "--absolute-git-dir"])?).join("kelp/checkpoint-index");
@@ -145,7 +145,7 @@ pub fn restore(dir: &Path, c: &str) -> Result<()> {
     // write the checkpoint's files through the copied index, not the real one
     git(dir, Some(&tmp), &["read-tree", c])?;
     git(dir, Some(&tmp), &["checkout-index", "-a", "-f"])?;
-    Ok(())
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -190,7 +190,7 @@ mod tests {
         let st = std::process::Command::new("git").arg("-C").arg(&d).args(["status", "--porcelain"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&st.stdout), "?? a.txt\n?? big.bin\n");
         // the restore saved the state before it
-        assert_eq!(super::list(&d)[0].1, "Before restoring a checkpoint");
+        assert_eq!(super::list(&d)[0].1, "Your files before the last restore");
         // past MAX checkpoints, only the newest KEEP stay, in order
         for i in 0..super::MAX {
             std::fs::write(d.join("a.txt"), format!("{i}\n")).unwrap();

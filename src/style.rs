@@ -1,8 +1,8 @@
 //! The design rules every kelp screen uses: the terminal's own background,
 //! palette 8 grey for chrome, palette 236 behind the selection, the text
-//! colour in bold for focus, and colour only for meaning: green for added
-//! and staged, red for removed, yellow for changed and not yet pushed,
-//! magenta for stashed, cyan for what comes from the remote.
+//! colour in bold for focus, and colour only for meaning: green for added,
+//! red for removed, yellow for changed and not yet pushed, magenta for
+//! stashed, cyan for what comes from the remote. Staged has no colour: a ✓.
 use ratatui::style::{Color, Modifier, Style};
 
 pub const GREY: Color = Color::Indexed(8);
@@ -12,6 +12,8 @@ pub const DEL: Color = Color::Indexed(1);
 pub const MOD: Color = Color::Indexed(11);
 pub const DIR: Color = Color::Indexed(4);
 pub const STASH: Color = Color::Indexed(5);
+/// behind the part of a scrollbar that stands for the lines on screen
+pub const THUMB: Color = Color::Indexed(240);
 /// commits to pull, and the "scope:" a commit subject starts with
 pub const REMOTE: Color = Color::Indexed(6);
 
@@ -43,6 +45,81 @@ pub fn focus() -> Style {
 }
 pub fn selected() -> Style {
     Style::new().bg(SEL).add_modifier(Modifier::BOLD)
+}
+
+/// The two cells beside a line that differs from git: a green bar for an
+/// added line, a yellow one for a changed line, and a red foot where lines
+/// were removed below it (3, or 4 for a changed line with such a foot).
+pub fn mark_cells(mark: u8) -> [(&'static str, Color); 2] {
+    let (none, foot) = ((" ", GREY), ("▂", DEL));
+    match mark {
+        1 => [("▎", ADD), none],
+        2 => [("▎", MOD), none],
+        3 => [foot, foot],
+        4 => [("▎", MOD), foot],
+        _ => [none, none],
+    }
+}
+
+/// A scrollbar one cell wide, `h` rows down from (`x`, `y`), for `n` lines
+/// of which those from `top` are on screen: a lighter part for those lines,
+/// and a mark in each row that stands for lines that differ from git.
+/// Nothing is drawn when all the lines fit: there is nothing to scroll.
+/// `hot`: the mouse is on it.
+pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize, n: usize, top: usize, marks: &[u8], hot: bool) {
+    if n <= h || h == 0 {
+        return;
+    }
+    let thumb = (top * h / n)..((top + h) * h).div_ceil(n);
+    for row in 0..h {
+        let (a, b) = (row * n / h, ((row + 1) * n).div_ceil(h).min(n));
+        let here = marks.get(a..b.max(a)).unwrap_or(&[]);
+        // changed over added, when a row stands for several lines; removed lines
+        // show beside either, as the red left half of the cell
+        let bar = [2u8, 4, 1].into_iter().find(|k| here.contains(k)).map(|k| mark_cells(k)[0].1);
+        let removed = here.iter().any(|k| matches!(k, 3 | 4));
+        let mut st = Style::new().fg(bar.unwrap_or(if removed { DEL } else { GREY }));
+        if bar.is_some() && removed {
+            st = st.bg(DEL);
+        } else if thumb.contains(&row) {
+            st = st.bg(THUMB);
+        }
+        buf[(x, y + row as u16)].set_symbol(if bar.is_some() || removed { "▐" } else { " " }).set_style(st);
+    }
+    if hot {
+        hover(buf, ratatui::layout::Rect { x, y, width: 1, height: h as u16 });
+    }
+}
+
+/// The first line to show after a press on row `row` of that scrollbar:
+/// the part of the file the row stands for goes to the middle of the view.
+pub fn scrollbar_top(row: usize, h: usize, n: usize) -> usize {
+    let h = h.max(1);
+    (row.min(h - 1) * n.max(h) / h).saturating_sub(h / 2).min(n.saturating_sub(h))
+}
+
+/// Shows that a click on `r` does something: a lighter background under the
+/// mouse, for rows, boxes and labels. A selected row keeps its own.
+pub fn hover(buf: &mut ratatui::buffer::Buffer, r: ratatui::layout::Rect) {
+    let bg = Tints::detect_cached().hover;
+    let r = r.intersection(buf.area);
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if buf[(x, y)].bg == Color::Reset {
+                buf[(x, y)].set_bg(bg);
+            }
+        }
+    }
+}
+
+/// The same for a button of one or two signs, such as + and ▾: its colours swap.
+pub fn lit(buf: &mut ratatui::buffer::Buffer, r: ratatui::layout::Rect) {
+    buf.set_style(r.intersection(buf.area), Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD));
+}
+
+/// The line between two columns. It is bold while the mouse is on it or drags it.
+pub fn bar(hot: bool) -> (&'static str, Style) {
+    if hot { ("┃", focus()) } else { ("│", chrome()) }
 }
 
 /// `spans` cut to `room` columns, with … where text was left out.
@@ -80,6 +157,8 @@ pub struct Tints {
     pub del_strong: Color,
     /// whether the terminal background is dark
     pub dark: bool,
+    /// behind what the mouse is on and a click would act on: weaker than the selection
+    pub hover: Color,
 }
 
 impl Tints {
@@ -107,7 +186,8 @@ impl Tints {
         } else {
             ((0x1a, 0x7f, 0x37), (0xcf, 0x22, 0x2e), 0.12)
         };
-        Tints { add: mix(green, bg, a), del: mix(red, bg, a), add_strong: mix(green, bg, a * 2.6), del_strong: mix(red, bg, a * 2.6), dark }
+        let hover = mix(if dark { (255, 255, 255) } else { (0, 0, 0) }, bg, 0.06);
+        Tints { add: mix(green, bg, a), del: mix(red, bg, a), add_strong: mix(green, bg, a * 2.6), del_strong: mix(red, bg, a * 2.6), dark, hover }
     }
 }
 
