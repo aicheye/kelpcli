@@ -18,12 +18,39 @@ use ratatui::widgets::{Block, Widget};
 pub enum GitRow {
     Heading(&'static str, usize),
     File(usize),
-    Commit(String, String),
+    /// a place in the stash list
+    Stash(usize),
+    /// a place in the list of recent commits
+    Commit(usize),
     Gap,
 }
 
+/// What a git pane row shows, apart from where it is in the list.
+#[derive(Clone, PartialEq)]
+pub enum GitKey {
+    /// section, path, and the file's place among the files of its section
+    File(Section, String, usize),
+    /// a stash or a commit, by its hash
+    Stash(String),
+    Commit(String),
+}
+
 impl App {
-    /// The rows under the commit box: files by section, then recent commits.
+    fn git_key_at(&self, rows: &[GitRow], i: usize) -> Option<GitKey> {
+        let files = &self.diff.files;
+        match rows.get(i)? {
+            GitRow::File(f) => {
+                let file = files.get(*f)?;
+                let nth = files[..*f].iter().filter(|g| g.section == file.section).count();
+                Some(GitKey::File(file.section, file.path.clone(), nth))
+            }
+            GitRow::Stash(i) => Some(GitKey::Stash(self.stashes.get(*i)?.hash.clone())),
+            GitRow::Commit(i) => Some(GitKey::Commit(self.recent.get(*i)?.hash.clone())),
+            _ => None,
+        }
+    }
+
+    /// The rows under the commit box: files by section, stashes, then recent commits.
     pub fn build_git_rows(&mut self) {
         let files = &self.diff.files;
         let mut rows = Vec::new();
@@ -41,10 +68,41 @@ impl App {
             rows.extend((0..files.len()).map(GitRow::File));
             rows.push(GitRow::Gap);
         }
+        if !self.stashes.is_empty() {
+            rows.push(GitRow::Heading("Stashes", self.stashes.len()));
+            rows.extend((0..self.stashes.len()).map(GitRow::Stash));
+            rows.push(GitRow::Gap);
+        }
         rows.push(GitRow::Heading("Commits", self.recent.len()));
-        rows.extend(self.recent.iter().map(|(h, s)| GitRow::Commit(h.clone(), s.clone())));
+        rows.extend((0..self.recent.len()).map(GitRow::Commit));
+        // the selection follows its file or commit when rows above it come and go;
+        // a file that left its section gives its place to the next one there
+        if let Some((at, key)) = self.git_key.clone().filter(|(at, _)| *at == self.git_sel) {
+            let keys: Vec<Option<GitKey>> = (0..rows.len()).map(|i| self.git_key_at(&rows, i)).collect();
+            // a file is the same file wherever it stands in its section
+            let like = |k: &Option<GitKey>| match (k, &key) {
+                (Some(GitKey::File(s, p, _)), GitKey::File(s2, p2, _)) => s == s2 && p == p2,
+                (k, _) => k.as_ref() == Some(&key),
+            };
+            let same = keys.iter().position(like);
+            let place = || match &key {
+                GitKey::File(sec, _, nth) => {
+                    let mine: Vec<usize> = (0..rows.len()).filter(|&i| matches!(&keys[i], Some(GitKey::File(s, ..)) if s == sec)).collect();
+                    mine.get((*nth).min(mine.len().saturating_sub(1))).copied()
+                }
+                GitKey::Stash(_) | GitKey::Commit(_) => None,
+            };
+            self.git_sel = same.or_else(place).unwrap_or(at);
+        }
+        self.git_sel = self.git_sel.min(rows.len().saturating_sub(1));
+        // headings and gaps cannot be selected: take the nearest file or commit
+        let pick = |i: &usize| matches!(rows.get(*i), Some(GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_)));
+        if !pick(&self.git_sel) {
+            let near = (self.git_sel..rows.len()).find(pick).or_else(|| (0..self.git_sel).rev().find(pick));
+            self.git_sel = near.unwrap_or(self.git_sel);
+        }
+        self.git_key = self.git_key_at(&rows, self.git_sel).map(|k| (self.git_sel, k));
         self.git_rows = rows;
-        self.git_sel = self.git_sel.min(self.git_rows.len().saturating_sub(1));
     }
 
     pub fn view_name(&self) -> String {
@@ -57,11 +115,16 @@ impl App {
         if let Some(c) = self.commit() {
             return git::git(&["log", "-1", "--format=%h %s", &c]).map_or(c, |s| s.trim().to_string());
         }
-        if let [base, stash] = self.args.as_slice()
-            && base.starts_with("stash@") {
-                return stash.clone();
-            }
+        if let Some(s) = self.shown_stash() {
+            return format!("Stash: {}", s.name);
+        }
         self.args.join(" ")
+    }
+
+    /// The stash the diff shows, if it shows one.
+    fn shown_stash(&self) -> Option<&git::Stash> {
+        let [_, id] = self.args.as_slice() else { return None };
+        self.stashes.iter().find(|s| s.id == *id)
     }
 
     /// The status bar for Changes: a mode word and the few keys that
@@ -74,7 +137,7 @@ impl App {
                     Section::Conflicts => vec![("e", "edit"), ("s", "mark resolved")],
                     _ => vec![("enter", "show"), ("s", "stage"), ("d", "discard"), ("C", "commit")],
                 },
-                Some(GitRow::Commit(..)) => vec![("enter", "open"), ("→", "more")],
+                Some(GitRow::Stash(_) | GitRow::Commit(_)) => vec![("enter", "open"), ("→", "more")],
                 _ => vec![],
             }
         } else {
@@ -141,16 +204,26 @@ impl App {
         let boxr = Rect { height: 3.min(area.height), ..area };
         self.commit_box = boxr;
         let staged = self.state.staged;
-        let label = match (self.args.is_empty(), staged) {
-            (false, _) => "Back to working tree: alt+home".to_string(),
-            (true, 0) if self.state.changed > 0 => "Commit all changes: C".to_string(),
-            (true, 0) => "Nothing to commit".to_string(),
-            (true, n) => format!("Commit {n} staged: C"),
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        // what the box does and its key, longest wording first; bold when there is something to do
+        let (labels, key, st): (Vec<String>, &str, Style) = match (self.args.is_empty(), staged) {
+            (false, _) => (vec!["Back to working tree".into(), "Working tree".into(), "← Tree".into()], "alt+home", bold),
+            (true, _) if self.state.conflicts > 0 => (vec!["Fix the conflicts first".into(), "Fix conflicts".into()], "", bold.fg(style::DEL)),
+            (true, _) if self.state.op.is_some() => (vec![format!("Continue {}", self.state.op.unwrap_or_default().to_lowercase()), "Continue".into()], "C", bold),
+            (true, 0) if self.state.changed > 0 => (vec!["Commit all changes".into(), "Commit all".into()], "C", bold),
+            (true, 0) => (vec!["Nothing to commit".into(), "No changes".into()], "", style::chrome()),
+            (true, n) => (vec![format!("Commit {n} staged"), format!("Commit {n}")], "C", bold),
         };
         let block = Block::bordered().border_style(style::chrome());
         let inner = block.inner(boxr);
         block.render(boxr, buf);
-        Line::styled(label, style::chrome()).render(inner, buf);
+        let w = inner.width as usize;
+        let with_key = labels.iter().find(|l| l.chars().count() + key.chars().count() + 3 <= w);
+        let label = with_key.or_else(|| labels.iter().find(|l| l.chars().count() < w)).or(labels.last()).cloned().unwrap_or_default();
+        Line::styled(format!(" {label}"), st).render(inner, buf);
+        if with_key.is_some() {
+            Line::from(Span::styled(format!("{key} "), style::chrome())).right_aligned().render(inner, buf);
+        }
 
         let list = Rect { y: area.y + boxr.height, height: area.height.saturating_sub(boxr.height + 1), ..area };
         let footer = Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area };
@@ -163,69 +236,129 @@ impl App {
             self.git_scroll = self.git_sel + 1 - h;
         }
         let shown_commit = self.commit();
+        let shown_stash = self.shown_stash().map(|s| s.hash.clone());
         for (y, row) in self.git_rows.iter().enumerate().skip(self.git_scroll).take(h) {
             let r = Rect { y: list.y + (y - self.git_scroll) as u16, height: 1, ..list };
             let cursor = focused && y == self.git_sel;
+            // with the keys here, only the cursor row is filled; a bar marks what the diff shows
+            let fill = |here: bool| if cursor { style::selected() } else if here && !focused { Style::new().bg(style::SEL) } else { Style::new() };
+            let bar = |here: bool| Span::styled(if here && focused && !cursor { "▎ " } else { "  " }, style::chrome());
+            // the row's text on the left, cut to leave room for what is on the right
+            let draw = |buf: &mut Buffer, st: Style, left: Vec<Span>, right: Vec<Span>| {
+                buf.set_style(r, st);
+                let rw: usize = right.iter().map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref())).sum();
+                Line::from(style::fit(left, (r.width as usize).saturating_sub(rw + 1))).render(r, buf);
+                Line::from(right).right_aligned().render(r, buf);
+            };
             match row {
                 GitRow::Gap => {}
                 GitRow::Heading(t, n) => {
-                    Line::from(vec![Span::styled(format!(" {t} "), style::focus()), Span::styled(n.to_string(), style::chrome())]).render(r, buf);
+                    // the colours of the section rules in the diff and of the counts in the status bar
+                    let color = match *t {
+                        "Staged" => bold.fg(style::ADD),
+                        "Changes" => bold.fg(style::MOD),
+                        "Conflicts" => bold.fg(style::DEL),
+                        "Stashes" => bold.fg(style::STASH),
+                        _ => bold,
+                    };
+                    // the commit list is cut at 30: a count of 30 would not be the number of commits
+                    let count = if *t == "Commits" && *n >= 30 { String::new() } else { n.to_string() };
+                    Line::from(vec![Span::styled(format!(" {t} "), color), Span::styled(count, style::chrome())]).render(r, buf);
                 }
                 GitRow::File(i) => {
                     let file = &self.diff.files[*i];
                     let here = *i == current && !self.diff.files.is_empty();
-                    let st = if cursor { style::selected() } else if here { Style::new().bg(style::SEL) } else { Style::new() };
-                    buf.set_style(r, st);
-                    let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_string();
+                    let st = fill(here);
+                    // "sub/" is a folder with its own repository: its name is "sub/"
+                    let whole = file.path.trim_end_matches('/');
+                    let name = format!("{}{}", whole.rsplit('/').next().unwrap_or(whole), &file.path[whole.len()..]);
                     let dir = file.path.strip_suffix(&name).unwrap_or("").trim_end_matches('/').to_string();
-                    Line::from(vec![
-                        Span::raw("  "),
+                    // a folded file is one you have read: its name and counts are grey
+                    let read = self.diff.is_folded(*i);
+                    let left = vec![
+                        bar(here),
                         Span::styled(format!("{} ", file.status), Style::new().fg(style::status(file.status))),
-                        Span::styled(name, st),
+                        Span::styled(name, if read { style::chrome().patch(st) } else { st }),
                         Span::styled(if dir.is_empty() { String::new() } else { format!("  {dir}") }, style::chrome()),
-                    ])
-                    .render(r, buf);
-                    // a button to stage or unstage, as in an editor's git view
+                    ];
+                    let tint = |c| if read { style::chrome() } else { Style::new().fg(c) };
+                    let mut right = vec![];
+                    if file.binary {
+                        right.push(Span::styled("binary", style::chrome()));
+                    }
+                    if file.added > 0 {
+                        right.push(Span::styled(format!("+{}", file.added), tint(style::ADD)));
+                    }
+                    if file.removed > 0 {
+                        right.push(Span::styled(format!(" −{}", file.removed), tint(style::DEL)));
+                    }
+                    // a button to stage or unstage, on the row the keys or the mouse are on
                     let button = match file.section {
+                        _ if !cursor && self.git_hover != Some(y) => "",
                         Section::Staged => "−",
                         Section::Commit => "",
                         _ => "+",
                     };
-                    Line::styled(format!("{button} "), style::chrome().patch(st)).right_aligned().render(r, buf);
+                    right.push(Span::styled(format!(" {button:1} "), st));
+                    draw(buf, st, left, right);
                 }
-                GitRow::Commit(hash, subject) => {
-                    let here = shown_commit.as_deref() == Some(hash.as_str());
-                    let st = if cursor { style::selected() } else if here { Style::new().bg(style::SEL) } else { Style::new() };
-                    buf.set_style(r, st);
-                    Line::from(vec![Span::styled(format!("  {} ", &hash[..7.min(hash.len())]), style::chrome().patch(st)), Span::styled(subject.clone(), st)]).render(r, buf);
+                GitRow::Stash(i) => {
+                    let stash = &self.stashes[*i];
+                    let here = shown_stash.as_deref() == Some(stash.hash.as_str());
+                    let st = fill(here);
+                    let left = vec![bar(here), Span::styled("≡ ", Style::new().fg(style::STASH)), Span::styled(stash.name.clone(), st)];
+                    draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(stash.time)), style::chrome())]);
+                }
+                GitRow::Commit(i) => {
+                    let c = &self.recent[*i];
+                    let here = shown_commit.as_deref() == Some(c.hash.as_str());
+                    let st = fill(here);
+                    // a filled yellow dot is a commit to push; the Push button has the same colour
+                    let dot = if c.unpushed { Span::styled("● ", Style::new().fg(style::MOD)) } else { Span::styled("○ ", style::chrome()) };
+                    let (scope, rest) = c.subject.split_at(scope_len(&c.subject));
+                    let left = vec![bar(here), dot, Span::styled(scope.to_string(), Style::new().fg(style::REMOTE)), Span::styled(rest.to_string(), st)];
+                    draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(c.time)), style::chrome())]);
                 }
             }
         }
-        // push and pull buttons at the bottom
+        // push and pull buttons at the bottom, when there is a remote to use them on
+        if !self.state.remote {
+            (self.push_button, self.pull_button) = (Rect::default(), Rect::default());
+            return;
+        }
         let mut push = format!("↑ Push{}", if self.state.ahead > 0 { format!(" {}", self.state.ahead) } else { String::new() });
         if !self.state.upstream {
             push = "↑ Publish".into();
         }
         let pull = format!("↓ Pull{}", if self.state.behind > 0 { format!(" {}", self.state.behind) } else { String::new() });
-        let bold = Style::new().add_modifier(Modifier::BOLD);
-        let push_st = if self.state.ahead > 0 || !self.state.upstream { bold } else { style::chrome() };
-        let pull_st = if self.state.behind > 0 { bold } else { style::chrome() };
+        let push_st = if self.state.ahead > 0 || !self.state.upstream { bold.fg(style::MOD) } else { style::chrome() };
+        let pull_st = if self.state.behind > 0 { bold.fg(style::REMOTE) } else { style::chrome() };
         self.push_button = Rect { x: footer.x + 1, width: push.chars().count() as u16, ..footer };
         self.pull_button = Rect { x: footer.x + 3 + push.chars().count() as u16, width: pull.chars().count() as u16, ..footer };
         Line::from(vec![Span::raw(" "), Span::styled(push, push_st), Span::raw("  "), Span::styled(pull, pull_st)]).render(footer, buf);
     }
 
-    /// Enter in the git pane: show a file in the diff, or open a commit.
+    /// Enter in the git pane: show a file in the diff, or open a stash or a commit.
     fn git_open(&mut self) -> Result<()> {
         match self.git_rows.get(self.git_sel).cloned() {
             Some(GitRow::File(f)) => {
                 self.diff.goto_file(f);
                 self.focus = Focus::Diff;
             }
-            Some(GitRow::Commit(h, _)) => self.act(Act::ShowCommit(h))?,
+            Some(GitRow::Stash(i)) => self.act(Act::ShowStash(self.stashes[i].id.clone()))?,
+            Some(GitRow::Commit(i)) => self.act(Act::ShowCommit(self.recent[i].hash.clone()))?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// The menu of the stash or commit selected in the git pane.
+    fn git_more(&mut self, i: usize) -> Result<()> {
+        match self.git_rows.get(i).cloned() {
+            Some(GitRow::Stash(s)) => self.act(Act::StashMenu(self.stashes[s].id.clone())),
+            Some(GitRow::Commit(c)) => self.act(Act::CommitMenu(self.recent[c].hash.clone())),
+            _ => Ok(()),
+        }
     }
 
     /// Puts the diff cursor on the file selected in the git pane, so stage
@@ -244,6 +377,12 @@ impl App {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if k.code == KeyCode::Tab || k.code == KeyCode::BackTab {
             self.focus = if self.focus == Focus::Git { Focus::Diff } else { Focus::Git };
+            // the git pane starts on the file the diff is on, unless a commit is selected
+            let cur = self.diff.current_file();
+            let on_commit = matches!(self.git_rows.get(self.git_sel), Some(GitRow::Stash(_) | GitRow::Commit(_)));
+            if let (Focus::Git, false, Some(i)) = (self.focus, on_commit, self.git_rows.iter().position(|r| matches!(r, GitRow::File(f) if *f == cur))) {
+                self.git_sel = i;
+            }
             return Ok(());
         }
         if self.focus == Focus::Git && !ctrl && !alt {
@@ -256,7 +395,7 @@ impl App {
                     if i < 0 || i as usize >= n {
                         return;
                     }
-                    if matches!(s.git_rows[i as usize], GitRow::File(_) | GitRow::Commit(..)) {
+                    if matches!(s.git_rows[i as usize], GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_)) {
                         s.git_sel = i as usize;
                         return;
                     }
@@ -271,14 +410,8 @@ impl App {
                     let _: () = step(self, -1);
                     Ok(())
                 },
-                KeyCode::Enter | KeyCode::Right if !matches!(self.git_rows.get(self.git_sel), Some(GitRow::Commit(..))) || k.code == KeyCode::Enter => {
-                    return self.git_open()
-                }
-                KeyCode::Right => {
-                    if let Some(GitRow::Commit(h, _)) = self.git_rows.get(self.git_sel).cloned() {
-                        return self.act(Act::CommitMenu(h));
-                    }
-                }
+                KeyCode::Right if matches!(self.git_rows.get(self.git_sel), Some(GitRow::Stash(_) | GitRow::Commit(_))) => return self.git_more(self.git_sel),
+                KeyCode::Enter | KeyCode::Right => return self.git_open(),
                 // a file in the list is staged whole
                 KeyCode::Char('s' | 'a') => {
                     return if self.git_target() { self.act(Act::StageFile) } else { Ok(()) };
@@ -364,6 +497,7 @@ impl App {
         let inside = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         match m.kind {
             MouseEventKind::Moved => {
+                self.git_hover = inside(self.git_list).then(|| self.git_scroll + (m.row - self.git_list.y) as usize);
                 self.diff.hover = None;
                 if inside(self.diff_area) {
                     let i = self.diff.scroll + (m.row - self.diff_area.y) as usize;
@@ -380,6 +514,9 @@ impl App {
                 let row = m.row.clamp(self.diff_area.y, self.diff_area.y + self.diff_area.height.saturating_sub(1)) - self.diff_area.y;
                 self.diff.select_row(row);
             }
+            // a sideways wheel shows the rest of long lines; the last 20 columns stay
+            MouseEventKind::ScrollRight if inside(self.diff_area) => self.diff.left = (self.diff.left + 6).min(self.diff.longest().saturating_sub(20)),
+            MouseEventKind::ScrollLeft if inside(self.diff_area) => self.diff.left = self.diff.left.saturating_sub(6),
             MouseEventKind::ScrollDown if inside(self.diff_area) => self.diff.scroll_by(3),
             MouseEventKind::ScrollUp if inside(self.diff_area) => self.diff.scroll_by(-3),
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside(self.git_list) => {
@@ -395,7 +532,8 @@ impl App {
                     // the column where the old and new sides meet
                     self.drag = Drag::DiffSplit;
                 } else if inside(self.commit_box) {
-                    self.act(Act::Commit)?;
+                    // the box reads "Back to working tree" while another diff is shown
+                    self.act(if self.args.is_empty() { Act::Commit } else { Act::WorkingTree })?;
                 } else if inside(self.push_button) {
                     self.act(Act::Push)?;
                 } else if inside(self.pull_button) {
@@ -403,7 +541,7 @@ impl App {
                 } else if inside(self.git_list) {
                     self.focus = Focus::Git;
                     let i = self.git_scroll + (m.row - self.git_list.y) as usize;
-                    if !matches!(self.git_rows.get(i), Some(GitRow::File(_) | GitRow::Commit(..))) {
+                    if !matches!(self.git_rows.get(i), Some(GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_))) {
                         return Ok(());
                     }
                     self.git_sel = i;
@@ -452,9 +590,9 @@ impl App {
                         self.diff.goto_file(f);
                         self.picker = Some(Picker::menu(actions::context(self), m.column, m.row + 1));
                     }
-                    Some(GitRow::Commit(h, _)) => {
+                    Some(GitRow::Stash(_) | GitRow::Commit(_)) => {
                         self.git_sel = i;
-                        self.act(Act::CommitMenu(h))?;
+                        self.git_more(i)?;
                     }
                     _ => {}
                 }
@@ -477,5 +615,14 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// The length of the "scope: " a commit subject starts with, as in
+/// "diff: fold read files" or "fix(parser): keep the last line". 0 without one.
+fn scope_len(subject: &str) -> usize {
+    match subject.split_once(": ") {
+        Some((head, _)) if head.len() <= 24 && !head.contains(char::is_whitespace) => head.len() + 1,
+        _ => 0,
     }
 }

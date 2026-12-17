@@ -44,20 +44,35 @@ pub fn note(args: &[String]) -> Result<()> {
         ["add", place, text @ ..] if !text.is_empty() => {
             let (file, line) = place.rsplit_once(':').context("place must be <file>:<line>")?;
             let side = if old { "old" } else { "new" };
-            let note = Note {
-                id: String::new(),
-                file: file.into(),
-                side: side.into(),
-                line: line.parse().context("line must be a number")?,
-                body: text.join(" "),
-                author,
-                parent: None,
-                anchor: vec![],
+            let line: u32 = line.parse().context("line must be a number")?;
+            // the path may be absolute, or count from the current folder or the repository's top
+            let root = store.root().to_path_buf();
+            let found = [repo.join(file), root.join(file)].iter().filter_map(|p| p.canonicalize().ok()).find_map(|p| Some(p.strip_prefix(&root).ok()?.to_string_lossy().into_owned()));
+            let file = match (found, old) {
+                (Some(rel), false) => {
+                    let n = crate::notes::read(&root.join(&rel)).map_or(0, |t| t.lines().count());
+                    if line == 0 || line as usize > n {
+                        bail!("{rel} has {n} lines, so the line must be 1 to {n}");
+                    }
+                    rel
+                }
+                (Some(rel), true) => rel,
+                // a file deleted since the last commit still has an old side
+                (None, true) if line > 0 && crate::git::run(&["-C", &root.to_string_lossy(), "cat-file", "-e", &format!("HEAD:{file}")]).is_ok() => file.to_string(),
+                (None, _) => bail!("No file {file} in {}", root.display()),
             };
+            if line == 0 {
+                bail!("Lines count from 1");
+            }
+            let note = Note { id: String::new(), file, side: side.into(), line, body: text.join(" "), author, parent: None, anchor: vec![], stale: false };
             println!("{}", store.add(note)?);
         }
         ["reply", id, text @ ..] if !text.is_empty() => println!("{}", store.reply(id, &author, &text.join(" "))?),
-        ["rm", id] => store.remove(id)?,
+        ["rm", id] => {
+            if store.remove(id)?.is_empty() {
+                bail!("No note {id}. See the ids with: kelp note list");
+            }
+        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
@@ -110,6 +125,13 @@ fn selection_context(gd: &Path, cwd: &Path, sid: &str) -> Option<String> {
 /// Agent hook. `prompt` saves a checkpoint and prints user notes this session has not seen;
 /// `stop` blocks the stop once per seen note that still has no reply.
 pub fn hook(mode: &str) -> Result<()> {
+    if !matches!(mode, "prompt" | "stop") {
+        bail!("usage: kelp hook prompt|stop");
+    }
+    // an agent sends its JSON on stdin; typed by hand there is nothing to read
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        bail!("kelp hook {mode} is run by a coding agent, which sends JSON on stdin. To connect one, run: kelp setup");
+    }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
@@ -148,7 +170,12 @@ pub fn hook(mode: &str) -> Result<()> {
     let exe = std::env::current_exe()?.display().to_string();
     let reply = format!("{exe} note reply --repo {root} <id> '<one sentence>'");
     let describe = |n: &Note| {
-        let mut s = format!("- {}  id={}\n  note: {}", n.place(), n.id, n.body);
+        let mut s = format!("- {}  id={}", n.place(), n.id);
+        // the line as it read when the note was added, so the agent need not open the file
+        if let Some(code) = n.anchor.get(1).filter(|c| !c.trim().is_empty()) {
+            s += &format!("\n  line: {}", code.trim());
+        }
+        s += &format!("\n  note: {}", n.body);
         if let Some(p) = store.thread_start(n) {
             s += &format!("\n  (in reply to: {})", p.body);
         }
@@ -187,7 +214,7 @@ pub fn hook(mode: &str) -> Result<()> {
             }
             println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));
         }
-        _ => bail!("usage: kelp hook prompt|stop"),
+        _ => {}
     }
     std::fs::create_dir_all(state.parent().unwrap())?;
     use std::io::Write;

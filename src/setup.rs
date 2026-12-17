@@ -38,34 +38,88 @@ fn installed(h: &str) -> bool {
     }
 }
 
-/// Adds `<exe> hook prompt` and `<exe> hook stop` to the hooks JSON at
-/// `path`, leaving other hooks and keys as they are. Returns false when
-/// both were there already.
-fn add_hooks(path: &Path, exe: &str) -> Result<bool> {
+const EVENTS: [(&str, &str); 2] = [("UserPromptSubmit", "prompt"), ("Stop", "stop")];
+
+fn read_json(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut v: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))?
-    };
-    let mut changed = false;
-    for (event, mode) in [("UserPromptSubmit", "prompt"), ("Stop", "stop")] {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))
+}
+
+/// Whether a hook entry runs `kelp hook <mode>`, from any kelp binary.
+fn is_ours(h: &Value, mode: &str) -> bool {
+    h["command"].as_str().is_some_and(|c| c.contains("kelp") && c.ends_with(&format!("hook {mode}")))
+}
+
+/// What `add_hooks` did to a hooks file.
+#[derive(PartialEq, Debug)]
+enum Done {
+    Added,
+    /// the hooks were there, calling the kelp binary at this other path
+    Updated(String),
+    Same,
+}
+
+/// Adds `<exe> hook prompt` and `<exe> hook stop` to the hooks JSON at `path`,
+/// keeping other hooks. Hooks that call another kelp binary are pointed at this one.
+fn add_hooks(path: &Path, exe: &str) -> Result<Done> {
+    let mut v = read_json(path)?;
+    let mut done = Done::Same;
+    for (event, mode) in EVENTS {
         let hooks = v.as_object_mut().context("top level is not an object")?.entry("hooks").or_insert(json!({}));
         let list = hooks.as_object_mut().context("\"hooks\" is not an object")?.entry(event).or_insert(json!([]));
         let list = list.as_array_mut().with_context(|| format!("\"hooks.{event}\" is not a list"))?;
-        let ours = format!("hook {mode}");
-        let present = list.iter().any(|g| {
-            g["hooks"].as_array().is_some_and(|hs| {
-                hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains("kelp") && c.ends_with(&ours)))
-            })
-        });
-        if !present {
-            list.push(json!({ "hooks": [{ "type": "command", "command": format!("{exe} {ours}"), "timeout": 30 }] }));
-            changed = true;
+        let want = format!("{exe} hook {mode}");
+        let mut found = false;
+        for h in list.iter_mut().filter_map(|g| g["hooks"].as_array_mut()).flatten().filter(|h| is_ours(h, mode)) {
+            found = true;
+            let old = h["command"].as_str().unwrap_or_default().to_string();
+            if old != want {
+                h["command"] = json!(want);
+                done = Done::Updated(old.trim_end_matches(&format!(" hook {mode}")).to_string());
+            }
+        }
+        if !found {
+            list.push(json!({ "hooks": [{ "type": "command", "command": want, "timeout": 30 }] }));
+            done = Done::Added;
         }
     }
-    if changed {
+    if done != Done::Same {
         std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
+    }
+    Ok(done)
+}
+
+/// Takes kelp's hooks out of the hooks JSON at `path`, and the lists they
+/// leave empty. Returns whether there were any.
+fn remove_hooks(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut v = read_json(path)?;
+    let mut changed = false;
+    let Some(hooks) = v.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(false) };
+    for (event, mode) in EVENTS {
+        let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else { continue };
+        for g in list.iter_mut() {
+            if let Some(hs) = g["hooks"].as_array_mut() {
+                let before = hs.len();
+                hs.retain(|h| !is_ours(h, mode));
+                changed |= hs.len() != before;
+            }
+        }
+        list.retain(|g| g["hooks"].as_array().is_none_or(|hs| !hs.is_empty()));
+        if list.is_empty() {
+            hooks.remove(event);
+        }
+    }
+    if hooks.is_empty() {
+        v.as_object_mut().unwrap().remove("hooks");
+    }
+    if changed {
         std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
     }
     Ok(changed)
@@ -106,40 +160,70 @@ export const Kelp = async ({{ $, directory, client }}) => {{
 }
 
 fn install(h: &str, exe: &str) -> Result<String> {
+    let said = |done: Done, p: &Path| match done {
+        Done::Added => format!("hooks added to {}", p.display()),
+        Done::Same => format!("hooks already in {}", p.display()),
+        Done::Updated(old) => format!("hooks in {} now call this kelp (they called {old})", p.display()),
+    };
     Ok(match h {
         "claude" => {
             let p = home().join(".claude/settings.json");
-            let done = if add_hooks(&p, exe)? { "added to" } else { "already in" };
-            format!("claude: hooks {done} {}", p.display())
+            format!("claude: {}", said(add_hooks(&p, exe)?, &p))
         }
         "codex" => {
             let p = codex_home().join("hooks.json");
-            let done = if add_hooks(&p, exe)? { "added to" } else { "already in" };
-            format!("codex: hooks {done} {}; run /hooks in Codex once to trust them", p.display())
+            format!("codex: {}; run /hooks in Codex once to trust them", said(add_hooks(&p, exe)?, &p))
         }
         "opencode" => {
             let p = opencode_dir().join("plugins/kelp.js");
+            let plugin = opencode_plugin(exe);
+            if std::fs::read_to_string(&p).is_ok_and(|t| t == plugin) {
+                return Ok(format!("opencode: plugin already in {}", p.display()));
+            }
             std::fs::create_dir_all(p.parent().unwrap())?;
-            std::fs::write(&p, opencode_plugin(exe))?;
+            std::fs::write(&p, plugin)?;
             format!("opencode: plugin written to {}", p.display())
         }
         _ => bail!("unknown agent {h}; kelp supports {}", HARNESSES.join(", ")),
     })
 }
 
-/// `kelp setup [claude|codex|opencode ...]`; with no names, every one installed.
-pub fn setup(names: &[String]) -> Result<()> {
-    let exe = std::env::current_exe()?.display().to_string();
-    let wanted: Vec<&str> = if names.is_empty() {
-        HARNESSES.into_iter().filter(|h| installed(h)).collect()
-    } else {
-        names.iter().map(String::as_str).collect()
+fn uninstall(h: &str) -> Result<String> {
+    let said = |p: &Path| -> Result<String> {
+        Ok(if remove_hooks(p)? { format!("hooks removed from {}", p.display()) } else { format!("no kelp hooks in {}", p.display()) })
     };
+    Ok(match h {
+        "claude" => format!("claude: {}", said(&home().join(".claude/settings.json"))?),
+        "codex" => format!("codex: {}", said(&codex_home().join("hooks.json"))?),
+        "opencode" => {
+            let p = opencode_dir().join("plugins/kelp.js");
+            // only the file setup wrote, not a plugin of the same name
+            if std::fs::read_to_string(&p).is_ok_and(|t| t.starts_with("// Written by `kelp setup`")) {
+                std::fs::remove_file(&p)?;
+                format!("opencode: plugin removed from {}", p.display())
+            } else {
+                format!("opencode: no kelp plugin in {}", p.display())
+            }
+        }
+        _ => bail!("unknown agent {h}; kelp supports {}", HARNESSES.join(", ")),
+    })
+}
+
+/// `kelp setup [--remove] [claude|codex|opencode ...]`; with no names,
+/// every one installed.
+pub fn setup(args: &[String]) -> Result<()> {
+    let remove = args.iter().any(|a| a == "--remove");
+    let names: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--remove").collect();
+    if let Some(flag) = names.iter().find(|n| n.starts_with('-')) {
+        bail!("unknown option {flag}; usage: kelp setup [--remove] [agent...]");
+    }
+    let exe = std::env::current_exe()?.display().to_string();
+    let wanted: Vec<&str> = if names.is_empty() { HARNESSES.into_iter().filter(|h| installed(h)).collect() } else { names };
     if wanted.is_empty() {
         bail!("found none of {}; name one: kelp setup <agent>", HARNESSES.join(", "));
     }
     for h in wanted {
-        println!("{}", install(h, &exe)?);
+        println!("{}", if remove { uninstall(h)? } else { install(h, &exe)? });
     }
     Ok(())
 }
@@ -153,12 +237,26 @@ mod tests {
         let p = d.join("settings.json");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(&p, r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}}"#).unwrap();
-        assert!(super::add_hooks(&p, "/bin/kelp").unwrap());
-        assert!(!super::add_hooks(&p, "/bin/kelp").unwrap());
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        use super::Done;
+        assert_eq!(super::add_hooks(&p, "/bin/kelp").unwrap(), Done::Added);
+        assert_eq!(super::add_hooks(&p, "/bin/kelp").unwrap(), Done::Same);
+        let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap() };
+        let v = read();
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/bin/kelp hook prompt");
+        // another kelp binary takes the hooks over instead of adding a second pair
+        assert_eq!(super::add_hooks(&p, "/opt/kelp").unwrap(), Done::Updated("/bin/kelp".into()));
+        assert_eq!(read()["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(read()["hooks"]["Stop"][1]["hooks"][0]["command"], "/opt/kelp hook stop");
+        // removing leaves the other hook and the other keys
+        assert!(super::remove_hooks(&p).unwrap());
+        assert!(!super::remove_hooks(&p).unwrap());
+        let v = read();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "other");
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(v["hooks"].get("UserPromptSubmit").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -46,14 +46,35 @@ pub struct File {
 }
 
 impl File {
-    /// A patch holding only hunk `h`, for `git apply`.
-    pub fn patch(&self, h: usize) -> String {
+    /// The name a renamed file had before.
+    pub fn renamed_from(&self) -> Option<String> {
+        let old = self.head.iter().find_map(|l| l.strip_prefix("rename from "))?;
+        Some(if old.starts_with('"') { unquote(old) } else { old.to_string() })
+    }
+
+    /// A patch holding only hunk `h`, for `git apply`, or `git apply -R`
+    /// with `reverse`.
+    pub fn patch(&self, h: usize, reverse: bool) -> String {
         let mut p = String::new();
-        for l in self.head.iter().chain(&self.hunks[h].raw) {
+        for l in self.head_for(reverse).iter().chain(&self.hunks[h].raw) {
             p.push_str(l);
             p.push('\n');
         }
         p
+    }
+
+    /// The patch head. For `git apply -R` on a renamed file it names only the
+    /// new path: with the rename lines, undoing one hunk undoes the rename too.
+    fn head_for(&self, reverse: bool) -> Vec<String> {
+        let plus = self.head.iter().find(|l| l.starts_with("+++ "));
+        let (true, Some(plus)) = (reverse && self.renamed_from().is_some(), plus) else { return self.head.clone() };
+        let b = &plus[4..];
+        // git quotes a path with special characters: "b/na\303\257ve.txt"
+        let a = match b.strip_prefix("\"b/") {
+            Some(rest) => format!("\"a/{rest}"),
+            None => format!("a/{}", b.strip_prefix("b/").unwrap_or(b)),
+        };
+        vec![format!("diff --git {a} {b}"), format!("--- {a}"), plus.clone()]
     }
 }
 
@@ -97,12 +118,34 @@ impl File {
                     _ => raw.clone(),
                 };
                 last_kept = true;
-                match line.as_bytes()[0] {
-                    b'+' => news += 1,
-                    b'-' => olds += 1,
+                match line.as_bytes().first() {
+                    Some(b'+') => news += 1,
+                    Some(b'-') => olds += 1,
                     _ => (olds, news) = (olds + 1, news + 1),
                 }
                 body.push(line);
+            }
+            // "\ No newline at end of file" is valid only after the last line of its side.
+            // Where picked lines follow it, the line before it is written with its line break.
+            let mut k = 1;
+            while k < body.len() {
+                let sign = |l: &String| l.as_bytes().first().copied().unwrap_or(b' ');
+                let after = |signs: &[u8]| body[k + 1..].iter().any(|l| signs.contains(&sign(l)));
+                let fix = match (body[k].starts_with('\\'), sign(&body[k - 1])) {
+                    (true, b' ') if after(b"+") => 1,
+                    (true, b'-') if after(b" -") => 2,
+                    (true, b'+') if after(b" +") => 2,
+                    _ => 0,
+                };
+                if fix == 1 {
+                    let text = body[k - 1][1..].to_string();
+                    body[k - 1] = format!("-{text}");
+                    body.insert(k + 1, format!("+{text}"));
+                } else if fix == 2 {
+                    body.remove(k);
+                    continue;
+                }
+                k += 1;
             }
             if !body.iter().any(|l| l.starts_with('+') || l.starts_with('-')) {
                 continue;
@@ -121,7 +164,8 @@ impl File {
         // unstaging part of a new file, or staging part of a deletion,
         // leaves the file in place: the patch is an ordinary change to it
         let (new, gone) = (partial && reverse, partial && !reverse);
-        let head = self.head.iter().filter_map(|l| match l.as_str() {
+        let head = self.head_for(reverse);
+        let head = head.iter().filter_map(|l| match l.as_str() {
             l if new && l.starts_with("new file mode") => None,
             l if gone && l.starts_with("deleted file mode") => None,
             "--- /dev/null" if new => Some(format!("--- a/{}", self.path)),
@@ -130,6 +174,58 @@ impl File {
         });
         head.map(|l| l + "\n").collect::<String>() + &p
     }
+}
+
+/// Search results: path from the searched folder, line number, the line.
+pub type Hits = Vec<(String, usize, String)>;
+
+/// Lines under `dir` that hold `text`, and whether there are more than
+/// `limit`. A capital in `text` makes the case count.
+pub fn search(dir: &std::path::Path, text: &str, repo: bool, limit: usize) -> Result<(Hits, bool)> {
+    use std::io::{BufRead, Read};
+    // git grep also reads untracked files and leaves out ignored ones
+    let mut cmd = Command::new(if repo { "git" } else { "grep" });
+    if repo {
+        cmd.args(["grep", "-n", "-I", "--untracked", "--no-color", "-z", "-F"]);
+    } else {
+        cmd.args(["-rnIsF", "--null", "--exclude-dir=.git"]);
+    }
+    if !text.chars().any(char::is_uppercase) {
+        cmd.arg("-i");
+    }
+    cmd.args(["-e", text]);
+    if !repo {
+        cmd.arg(".");
+    }
+    let mut child = cmd.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running the search")?;
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (mut hits, mut more, mut line) = (vec![], false, vec![]);
+    while out.read_until(b'\n', &mut line)? > 0 {
+        if hits.len() == limit {
+            more = true;
+            break;
+        }
+        // git prints path NUL number NUL text; grep prints path NUL number ':' text
+        let (path, rest) = line.split_at(line.iter().position(|b| *b == 0).unwrap_or(0));
+        let rest = rest.get(1..).unwrap_or_default();
+        let cut = rest.iter().position(|b| *b == 0 || *b == b':').unwrap_or(rest.len());
+        if let Ok(n) = String::from_utf8_lossy(&rest[..cut]).parse::<usize>() {
+            let shown = String::from_utf8_lossy(rest.get(cut + 1..).unwrap_or_default());
+            let path = String::from_utf8_lossy(path);
+            hits.push((path.trim_start_matches("./").to_string(), n, shown.trim().chars().take(300).collect()));
+        }
+        line.clear();
+    }
+    // enough is read: the rest of the output is not waited for
+    let _ = child.kill();
+    let mut err = String::new();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+    let status = child.wait()?;
+    // 1 means no match; anything above is an error such as a bad folder
+    if hits.is_empty() && status.code().is_some_and(|c| c > 1) {
+        bail!("{}", message(err.as_bytes(), &["grep"]));
+    }
+    Ok((hits, more))
 }
 
 /// Runs `git apply` with `patch` on stdin.
@@ -141,12 +237,58 @@ pub fn apply(patch: &str, args: &[&str]) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("running git apply")?;
-    child.stdin.take().unwrap().write_all(patch.as_bytes())?;
+    child.stdin.take().unwrap().write_all(&bytes(patch))?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        bail!("git apply: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{}", message(&out.stderr, &["apply"]));
     }
     Ok(())
+}
+
+const HELD: std::ops::RangeInclusive<char> = '\u{f780}'..='\u{f7ff}';
+
+fn held(b: u8) -> char {
+    char::from_u32(0xF700 + b as u32).unwrap_or('?')
+}
+
+/// Bytes as text that `bytes` turns back into the same bytes, so a patch for a file
+/// that is not UTF-8 stays exact. Such a byte becomes one character of U+F780 to U+F7FF.
+pub fn text(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b)
+        && !s.contains(|c| HELD.contains(&c)) {
+            return s.to_string();
+        }
+    let mut out = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if HELD.contains(&c) {
+                // a real character of that range is kept as its three bytes
+                out.extend(c.encode_utf8(&mut [0; 4]).bytes().map(held));
+            } else {
+                out.push(c);
+            }
+        }
+        out.extend(chunk.invalid().iter().copied().map(held));
+    }
+    out
+}
+
+/// The bytes that `text` read.
+pub fn bytes(t: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(t.len());
+    for c in t.chars() {
+        if HELD.contains(&c) {
+            out.push((c as u32 - 0xF700) as u8);
+        } else {
+            out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+        }
+    }
+    out
+}
+
+/// A line from `text` for the screen: a byte that is not UTF-8 shows as its Latin-1 character.
+fn latin(t: &str) -> String {
+    t.chars().map(|c| if HELD.contains(&c) { (c as u32 - 0xF700) as u8 as char } else { c }).collect()
 }
 
 /// Git prints names with accents as octal escapes in quotes unless told not to.
@@ -180,11 +322,43 @@ fn unquote(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Line `line` of git's output as a toast sentence: no `fatal:` in front, single
+/// spaces, a capital first, and the file names listed under a line ending in a colon.
+pub fn sentence(text: &str, line: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(l) = lines.get(line) else { return String::new() };
+    let l = ["fatal: ", "error: ", "hint: "].iter().fold(l.trim(), |l, p| l.trim_start_matches(p));
+    let mut out = l.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.ends_with(':') {
+        let names: Vec<&str> = lines[line + 1..].iter().take_while(|n| n.starts_with([' ', '\t'])).map(|n| n.trim()).collect();
+        let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
+        out = format!("{out} {}{more}", names[..names.len().min(3)].join(", "));
+    }
+    let mut c = out.trim_end().chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// The line of git's output that says what went wrong.
+pub fn error_line(text: &str) -> Option<usize> {
+    text.lines().position(|l| ["error:", "fatal:", "CONFLICT"].iter().any(|p| l.trim_start().starts_with(p)))
+}
+
+/// Git's error output as one sentence: the first `fatal:` or `error:`
+/// line, else the first line that is not a hint.
+pub fn message(stderr: &[u8], args: &[&str]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let first = || text.lines().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("hint:"));
+    match error_line(&text).or_else(first) {
+        Some(i) => sentence(&text, i),
+        None => format!("git {} failed", args.first().unwrap_or(&"")),
+    }
+}
+
 /// Runs git for its effect and fails with git's message.
 pub fn run(args: &[&str]) -> Result<()> {
     let out = Command::new("git").args(QUOTE).args(args).output().context("running git")?;
     if !out.status.success() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{}", message(&out.stderr, args));
     }
     Ok(())
 }
@@ -196,25 +370,71 @@ pub fn git(args: &[&str]) -> Result<String> {
     // runs at the same time fails with "index.lock: File exists"
     let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(QUOTE).args(args).output().context("running git")?;
     if !out.status.success() && out.stdout.is_empty() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{}", message(&out.stderr, args));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `git` for a diff: bytes that are not UTF-8 are kept (see `text`).
+fn diff(args: &[&str]) -> Result<String> {
+    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(QUOTE).args(args).output().context("running git")?;
+    if !out.status.success() && out.stdout.is_empty() {
+        bail!("{}", message(&out.stderr, args));
+    }
+    Ok(text(&out.stdout))
+}
+
 const DIFF: [&str; 4] = ["diff", "--no-color", "--no-ext-diff", "-U3"];
+
+/// Whether diffs leave out changes that are only spaces or tabs (`git diff -w`).
+pub static HIDE_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The files of `git diff <args>`. With whitespace hidden, git leaves out a file whose
+/// changes are all whitespace: it is listed here without hunks, so it stays in view.
+fn read(args: &[&str], section: Section) -> Result<Vec<File>> {
+    let mut cmd = DIFF.to_vec();
+    cmd.extend(args);
+    let all = parse(&diff(&cmd)?, section);
+    if !HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(all);
+    }
+    cmd.insert(DIFF.len(), "-w");
+    let mut shown: std::collections::HashMap<String, File> = parse(&diff(&cmd)?, section).into_iter().map(|f| (f.path.clone(), f)).collect();
+    let blank = |mut f: File| {
+        f.hunks.clear();
+        f
+    };
+    Ok(all.into_iter().map(|f| shown.remove(&f.path).unwrap_or_else(|| blank(f))).collect())
+}
 
 /// With no args: staged changes, then unstaged changes and untracked files.
 /// Otherwise the args go to `git diff`, e.g. `main` or `abc123^!`.
 pub fn load(args: &[String]) -> Result<Vec<File>> {
     if !args.is_empty() {
-        let mut cmd: Vec<&str> = DIFF.to_vec();
-        cmd.extend(args.iter().map(String::as_str));
-        return Ok(parse(&git(&cmd)?, Section::Commit));
+        // a merge commit shows what it brought into its branch: the diff from its
+        // first parent. `X^!` alone gives git's combined diff, which is not shown.
+        let merge = match args {
+            [one] => one.strip_suffix("^!").filter(|c| run(&["rev-parse", "--verify", "-q", &format!("{c}^2")]).is_ok()),
+            _ => None,
+        };
+        let pair = merge.map(|c| [format!("{c}^1"), c.to_string()]);
+        let range: Vec<&str> = match &pair {
+            Some(p) => p.iter().map(String::as_str).collect(),
+            None => args.iter().map(String::as_str).collect(),
+        };
+        let mut files = read(&range, Section::Commit)?;
+        // a stash keeps untracked files in a third parent, which the diff above leaves out
+        if let [_, stash] = args
+            && stash.starts_with("stash@")
+            && let (Ok(_), Ok(empty)) = (run(&["rev-parse", "--verify", "-q", &format!("{stash}^3")]), git(&["hash-object", "-t", "tree", "/dev/null"]))
+        {
+            let third = format!("{stash}^3");
+            files.extend(read(&[empty.trim(), third.as_str()], Section::Commit)?);
+        }
+        return Ok(files);
     }
-    let mut cmd = DIFF.to_vec();
-    cmd.push("--cached");
-    let mut files = parse(&git(&cmd)?, Section::Staged);
-    for mut f in parse(&git(&DIFF)?, Section::Changes) {
+    let mut files = read(&["--cached"], Section::Staged)?;
+    for mut f in read(&[], Section::Changes)? {
         if f.status == 'U' {
             f.section = Section::Conflicts;
             files.insert(0, f);
@@ -255,16 +475,17 @@ fn untracked_from(path: &str, bytes: Vec<u8>) -> File {
     if f.binary || bytes.is_empty() {
         return f;
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = text(&bytes);
     let body = text.strip_suffix('\n').unwrap_or(&text);
+    // the text shown has no carriage return; the patch lines keep it
     let lines: Vec<Line> = body
         .split('\n')
         .enumerate()
-        .map(|(i, l)| Line { kind: Kind::Add, old: None, new: Some(i as u32 + 1), text: l.to_string() })
+        .map(|(i, l)| Line { kind: Kind::Add, old: None, new: Some(i as u32 + 1), text: latin(l.strip_suffix('\r').unwrap_or(l)) })
         .collect();
     let header = format!("@@ -0,0 +1,{} @@", lines.len());
     let mut raw = vec![header.clone()];
-    raw.extend(lines.iter().map(|l| format!("+{}", l.text)));
+    raw.extend(body.split('\n').map(|l| format!("+{l}")));
     f.added = lines.len();
     f.hunks.push(Hunk { header, lines, raw });
     f
@@ -281,7 +502,9 @@ fn range_start(s: &str) -> (u32, u32) {
 pub fn parse(text: &str, section: Section) -> Vec<File> {
     let mut files: Vec<File> = Vec::new();
     let (mut old, mut new, mut old_left, mut new_left) = (0u32, 0u32, 0u32, 0u32);
-    for raw in text.lines() {
+    // split at \n only: `lines` would drop the \r of a CRLF file, and a
+    // patch built from such lines does not apply
+    for raw in text.split_terminator('\n') {
         if raw.starts_with("\\ ") {
             if let Some(h) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
                 h.raw.push(raw.to_string());
@@ -292,30 +515,31 @@ pub fn parse(text: &str, section: Section) -> Vec<File> {
             let Some(f) = files.last_mut() else { continue };
             let Some(h) = f.hunks.last_mut() else { continue };
             h.raw.push(raw.to_string());
-            let (kind, body) = match raw.as_bytes().first() {
-                Some(b'+') => (Kind::Add, &raw[1..]),
-                Some(b'-') => (Kind::Del, &raw[1..]),
-                _ => (Kind::Ctx, raw.get(1..).unwrap_or("")),
+            let shown = raw.strip_suffix('\r').unwrap_or(raw);
+            let (kind, body) = match shown.as_bytes().first() {
+                Some(b'+') => (Kind::Add, &shown[1..]),
+                Some(b'-') => (Kind::Del, &shown[1..]),
+                _ => (Kind::Ctx, shown.get(1..).unwrap_or("")),
             };
             let line = match kind {
                 Kind::Add => {
                     new += 1;
                     new_left = new_left.saturating_sub(1);
                     f.added += 1;
-                    Line { kind, old: None, new: Some(new - 1), text: body.to_string() }
+                    Line { kind, old: None, new: Some(new - 1), text: latin(body) }
                 }
                 Kind::Del => {
                     old += 1;
                     old_left = old_left.saturating_sub(1);
                     f.removed += 1;
-                    Line { kind, old: Some(old - 1), new: None, text: body.to_string() }
+                    Line { kind, old: Some(old - 1), new: None, text: latin(body) }
                 }
                 Kind::Ctx => {
                     old += 1;
                     new += 1;
                     old_left = old_left.saturating_sub(1);
                     new_left = new_left.saturating_sub(1);
-                    Line { kind, old: Some(old - 1), new: Some(new - 1), text: body.to_string() }
+                    Line { kind, old: Some(old - 1), new: Some(new - 1), text: latin(body) }
                 }
             };
             h.lines.push(line);
@@ -394,6 +618,8 @@ pub struct RepoState {
     pub ahead: u32,
     pub behind: u32,
     pub upstream: bool,
+    /// whether there is a remote to push to and pull from
+    pub remote: bool,
     /// "Merging", "Rebasing", "Cherry-picking" or "Reverting"
     pub op: Option<&'static str>,
     pub conflicts: usize,
@@ -423,6 +649,7 @@ pub fn state() -> RepoState {
             st.changed += 1;
         }
     }
+    st.remote = st.upstream || git(&["remote"]).is_ok_and(|r| !r.trim().is_empty());
     let gd = git(&["rev-parse", "--absolute-git-dir"]).unwrap_or_default();
     let gd = std::path::Path::new(gd.trim());
     st.op = [
@@ -438,11 +665,93 @@ pub fn state() -> RepoState {
     st
 }
 
-/// Changes whenever the working tree or index does: git status plus the
-/// size and modification time of every changed file.
+/// A commit in the git pane's list.
+#[derive(Clone, Default)]
+pub struct Commit {
+    pub hash: String,
+    pub subject: String,
+    /// when it was committed, in seconds since 1970
+    pub time: u64,
+    /// on no branch of a remote yet
+    pub unpushed: bool,
+}
+
+/// The newest 30 commits. With `remote`, the ones no remote branch has are marked.
+pub fn recent(remote: bool) -> Vec<Commit> {
+    let local: std::collections::HashSet<String> = if remote {
+        git(&["rev-list", "--max-count=30", "HEAD", "--not", "--remotes"]).unwrap_or_default().lines().map(String::from).collect()
+    } else {
+        Default::default()
+    };
+    git(&["log", "-30", "--format=%H\t%ct\t%s"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(3, '\t');
+            let (hash, time, subject) = (p.next()?.to_string(), p.next()?.parse().unwrap_or(0), p.next()?.to_string());
+            Some(Commit { unpushed: local.contains(&hash), hash, subject, time })
+        })
+        .collect()
+}
+
+/// A stash in the git pane's list.
+#[derive(Clone, Default)]
+pub struct Stash {
+    /// its name for git: "stash@{0}"
+    pub id: String,
+    pub hash: String,
+    /// the message it was saved with, or "WIP on main" when it has none
+    pub name: String,
+    pub time: u64,
+}
+
+pub fn stashes() -> Vec<Stash> {
+    git(&["stash", "list", "--format=%gd\t%H\t%ct\t%gs"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(4, '\t');
+            let (id, hash, time, subject) = (p.next()?.to_string(), p.next()?.to_string(), p.next()?.parse().unwrap_or(0), p.next()?);
+            Some(Stash { id, hash, name: stash_name(subject), time })
+        })
+        .collect()
+}
+
+/// "On main: try the other layout" is "try the other layout";
+/// "WIP on main: 0e2468a Add a line" is "WIP on main".
+fn stash_name(subject: &str) -> String {
+    match subject.split_once(": ") {
+        Some((head, _)) if head.starts_with("WIP on ") => head.to_string(),
+        Some((head, rest)) if head.starts_with("On ") => rest.to_string(),
+        _ => subject.to_string(),
+    }
+}
+
+/// How long ago `time` was, in one short word: now, 5m, 3h, 2d, 6w, 4mo, 2y.
+pub fn age(time: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    age_of(now.saturating_sub(time))
+}
+
+fn age_of(secs: u64) -> String {
+    const DAY: u64 = 86400;
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..DAY => format!("{}h", secs / 3600),
+        s if s < 14 * DAY => format!("{}d", s / DAY),
+        s if s < 60 * DAY => format!("{}w", s / (7 * DAY)),
+        s if s < 365 * DAY => format!("{}mo", s / (30 * DAY)),
+        s => format!("{}y", s / (365 * DAY)),
+    }
+}
+
+/// Changes whenever the working tree, the index or the stash list does: git
+/// status, the size and modification time of every changed file, the stashes.
 pub fn fingerprint() -> String {
     let out = git(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default();
     let mut fp = out.clone();
+    fp += &git(&["stash", "list", "--format=%H"]).unwrap_or_default();
     for entry in out.split('\0') {
         if let Some(path) = entry.get(3..)
             && let Ok(m) = std::fs::metadata(path) {
@@ -455,6 +764,15 @@ pub fn fingerprint() -> String {
 #[cfg(test)]
 mod tests {
     use super::Section;
+
+    #[test]
+    fn stash_names_and_ages_are_short() {
+        assert_eq!(super::stash_name("On main: try the other layout"), "try the other layout");
+        assert_eq!(super::stash_name("WIP on main: 0e2468a Add a line"), "WIP on main");
+        assert_eq!(super::stash_name("On main: kelp: carried to another branch"), "kelp: carried to another branch");
+        let ages: Vec<String> = [5, 300, 7200, 3 * 86400, 21 * 86400, 100 * 86400, 800 * 86400].into_iter().map(super::age_of).collect();
+        assert_eq!(ages, ["now", "5m", "2h", "3d", "3w", "3mo", "2y"]);
+    }
     use std::collections::HashSet;
     use std::path::Path;
 
@@ -469,10 +787,10 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        c.stdin.take().unwrap().write_all(stdin.unwrap_or("").as_bytes()).unwrap();
+        c.stdin.take().unwrap().write_all(&super::bytes(stdin.unwrap_or(""))).unwrap();
         let o = c.wait_with_output().unwrap();
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8_lossy(&o.stdout).into()
+        super::text(&o.stdout)
     }
 
     /// The indexes of the lines in hunk 0 whose text is in `texts`.
@@ -483,6 +801,7 @@ mod tests {
 
     #[test]
     fn stage_and_unstage_lines() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kelp-lines-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -516,6 +835,55 @@ mod tests {
         let f = super::untracked_from("u.txt", b"p\nq\nr\n".to_vec());
         git_in(&d, &["apply", "-R"], Some(&f.patch_lines(&pick(&f, &["q"]), true)));
         assert_eq!(std::fs::read_to_string(d.join("u.txt")).unwrap(), "p\nr\n");
+        // a file with CRLF line endings: stage one changed line and one line of a new file
+        std::fs::write(d.join("w.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        git_in(&d, &["add", "w.txt"], None);
+        std::fs::write(d.join("w.txt"), "one\r\nTWO\r\nthree\r\nfour\r\n").unwrap();
+        let f = super::parse(&git_in(&d, &["diff", "--", "w.txt"], None), Section::Changes).remove(0);
+        assert_eq!(f.hunks[0].lines[1].text, "two");
+        git_in(&d, &["apply", "--cached"], Some(&f.patch(0, false)));
+        assert_eq!(git_in(&d, &["show", ":w.txt"], None), "one\r\nTWO\r\nthree\r\nfour\r\n");
+        git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch(0, true)));
+        git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["two", "TWO"]), false)));
+        assert_eq!(git_in(&d, &["show", ":w.txt"], None), "one\r\nTWO\r\nthree\r\n");
+        let f = super::untracked_from("v.txt", b"x\r\ny\r\n".to_vec());
+        std::fs::write(d.join("v.txt"), "x\r\ny\r\n").unwrap();
+        git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["y"]), false)));
+        assert_eq!(git_in(&d, &["show", ":v.txt"], None), "y\r\n");
+        // a file with no final line break: stage only the line added after its last line
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-gpg-sign", "-m", "e"];
+        std::fs::write(d.join("e.txt"), "first\nlast").unwrap();
+        git_in(&d, &["add", "e.txt"], None);
+        git_in(&d, &commit, None);
+        std::fs::write(d.join("e.txt"), "first\nlast, edited\nsecond").unwrap();
+        let f = super::parse(&git_in(&d, &["diff", "--", "e.txt"], None), Section::Changes).remove(0);
+        git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["second"]), false)));
+        assert_eq!(git_in(&d, &["show", ":e.txt"], None), "first\nlast\nsecond");
+        // then all of it, and unstage only the removal of the old last line
+        git_in(&d, &["add", "e.txt"], None);
+        let f = super::parse(&git_in(&d, &["diff", "--cached", "--", "e.txt"], None), Section::Staged).remove(0);
+        git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch_lines(&pick(&f, &["last"]), true)));
+        assert_eq!(git_in(&d, &["show", ":e.txt"], None), "first\nlast\nlast, edited\nsecond");
+        // a line appended with a line break after a last line that had none
+        git_in(&d, &["reset", "-q", "--", "e.txt"], None);
+        std::fs::write(d.join("e.txt"), "first\nlast\nmore\n").unwrap();
+        let f = super::parse(&git_in(&d, &["diff", "--", "e.txt"], None), Section::Changes).remove(0);
+        git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["more"]), false)));
+        assert_eq!(git_in(&d, &["show", ":e.txt"], None), "first\nlast\nmore\n");
+        // a staged rename with two edits: unstaging one line or one hunk keeps the rename
+        let body: String = (1..=30).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(d.join("was.txt"), &body).unwrap();
+        git_in(&d, &["add", "was.txt"], None);
+        git_in(&d, &commit, None);
+        std::fs::rename(d.join("was.txt"), d.join("n\u{ef}w name.txt")).unwrap();
+        std::fs::write(d.join("n\u{ef}w name.txt"), body.replace("row 3\n", "row 3!\n").replace("row 25\n", "row 25!\n")).unwrap();
+        git_in(&d, &["add", "was.txt", "n\u{ef}w name.txt"], None);
+        let f = super::parse(&git_in(&d, &["diff", "--cached", "-M"], None), Section::Staged).into_iter().find(|f| f.renamed_from().is_some()).unwrap();
+        assert_eq!((f.path.as_str(), f.hunks.len()), ("n\u{ef}w name.txt", 2));
+        git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch_lines(&pick(&f, &["row 3", "row 3!"]), true)));
+        git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch(1, true)));
+        assert_eq!(git_in(&d, &["show", ":n\u{ef}w name.txt"], None), body);
+        assert!(git_in(&d, &["ls-files", "was.txt"], None).is_empty());
         // a deleted file: stage the removal of one line
         git_in(&d, &["add", "a.txt"], None);
         git_in(&d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-gpg-sign", "-m", "2"], None);
@@ -523,7 +891,45 @@ mod tests {
         let f = super::parse(&git_in(&d, &["diff", "--", "a.txt"], None), Section::Changes).remove(0);
         git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["1"]), false)));
         assert_eq!(git_in(&d, &["show", ":a.txt"], None), "TWO\n3\nFOUR\n5\n");
+        // a file that is not UTF-8 (Latin-1, where é is the byte E9): staged lines keep their bytes
+        std::fs::write(d.join("l.txt"), b"caf\xe9\n").unwrap();
+        git_in(&d, &["add", "l.txt"], None);
+        std::fs::write(d.join("l.txt"), b"caf\xe9\nna\xefve\nlast\n").unwrap();
+        let f = super::parse(&git_in(&d, &["diff", "--", "l.txt"], None), Section::Changes).remove(0);
+        assert_eq!(f.hunks[0].lines[1].text, "naïve");
+        git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["naïve"]), false)));
+        assert_eq!(super::bytes(&git_in(&d, &["show", ":l.txt"], None)), b"caf\xe9\nna\xefve\n");
+        let f = super::untracked_from("u2.txt", b"new caf\xe9\n".to_vec());
+        git_in(&d, &["apply", "--cached"], Some(&f.patch(0, false)));
+        assert_eq!(super::bytes(&git_in(&d, &["show", ":u2.txt"], None)), b"new caf\xe9\n");
+        // search: tracked and untracked files, any case unless the text has a capital
+        std::fs::write(d.join("new.txt"), "fresh needle\n").unwrap();
+        std::fs::write(d.join("a.txt"), "1\n  Needle here\n").unwrap();
+        let (hits, more) = super::search(&d, "needle", true, 10).unwrap();
+        assert_eq!(hits, [("a.txt".to_string(), 2, "Needle here".to_string()), ("new.txt".to_string(), 1, "fresh needle".to_string())]);
+        assert!(!more);
+        assert_eq!(super::search(&d, "Needle", true, 10).unwrap().0.len(), 1);
+        assert!(super::search(&d, "needle", true, 1).unwrap().1);
+        assert!(super::search(&d, "no such text", true, 10).unwrap().0.is_empty());
+        // outside a repository grep does the same
+        assert_eq!(super::search(&d, "fresh", false, 10).unwrap().0, [("new.txt".to_string(), 1, "fresh needle".to_string())]);
+        // a cut-off sequence and a real character of the range that stands for such bytes
+        let odd = b"\xe2\x82 ok \xef\x9e\x80 \xff\n".to_vec();
+        assert_eq!(super::bytes(&super::text(&odd)), odd);
+        assert_eq!(super::text("naïve 文".as_bytes()), "naïve 文");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn error_text_is_one_sentence() {
+        let err = b"fatal: 'a b' is not a valid branch name\nhint: See `man git check-ref-format`\n";
+        assert_eq!(super::message(err, &["switch"]), "'a b' is not a valid branch name");
+        assert_eq!(super::message(b"error: pathspec 'x' did not match\n", &["add"]), "Pathspec 'x' did not match");
+        assert_eq!(super::message(b"", &["push"]), "git push failed");
+        // the files a message is about are on the indented lines under it
+        let clash = b"error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\n\tb.txt\nPlease commit your changes or stash them before you merge.\nAborting\n";
+        assert_eq!(super::message(clash, &["pull"]), "Your local changes to the following files would be overwritten by merge: a.txt, b.txt");
+        assert_eq!(super::sentence(" * [new branch]      HEAD -> topic", 0), "* [new branch] HEAD -> topic");
     }
 
     #[test]

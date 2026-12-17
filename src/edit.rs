@@ -18,16 +18,14 @@ const SELECTION: Color = Color::Indexed(239);
 
 pub struct Editor {
     pub path: PathBuf,
-    /// typing inserts text; otherwise keys are commands, as in vim
-    pub insert: bool,
-    /// the first key of a two-key command: dd, yy, gg
-    pub pending: Option<char>,
-    /// v was pressed: moves extend the selection
-    pub visual: bool,
+    /// keys type text. After esc they are commands, as on the other tabs
+    pub typing: bool,
     pub ta: TextArea<'static>,
     /// the text as last saved, to tell whether there are unsaved changes
     saved: Vec<String>,
     crlf: bool,
+    /// The file is not UTF-8: it is read and saved one byte per character.
+    pub latin1: bool,
     final_newline: bool,
     /// first shown row and column
     top: usize,
@@ -39,6 +37,10 @@ pub struct Editor {
     marked: Vec<String>,
     /// the file's time on disk when read or saved
     mtime: Option<std::time::SystemTime>,
+    /// the time on disk of a change already reported, so it is said once
+    warned: Option<std::time::SystemTime>,
+    /// the file was removed on disk while open: the text here is all that is left
+    gone: bool,
     pub area: Rect,
     gutter: u16,
     dragging: bool,
@@ -55,28 +57,93 @@ pub struct Editor {
     last_at: std::time::Instant,
 }
 
+/// Moves the cursor to a row and column. The text area's own jump stops at
+/// row 65535, so the rest of the way is made of single moves.
+fn jump(ta: &mut TextArea, (row, col): (usize, usize)) {
+    const MAX: usize = u16::MAX as usize;
+    let row = row.min(ta.lines().len().saturating_sub(1));
+    let col = col.min(ta.lines()[row].chars().count());
+    let len = ta.lines()[row].chars().count();
+    ta.move_cursor(CursorMove::Jump(row.min(MAX) as u16, if row <= MAX { col.min(MAX) as u16 } else { 0 }));
+    if row <= MAX && col <= MAX {
+        return;
+    }
+    for _ in MAX..row {
+        ta.move_cursor(CursorMove::Down);
+    }
+    if col == len {
+        return ta.move_cursor(CursorMove::End);
+    }
+    // each step costs the length of the line so far: a far column inside a line is not reached
+    for _ in 0..if row > MAX { col.min(2000) } else { 0 } {
+        ta.move_cursor(CursorMove::Forward);
+    }
+}
+
+/// What happened to the open file on disk, from `Editor::disk_change`.
+#[derive(PartialEq)]
+pub enum Disk {
+    Same,
+    /// read again; there were no unsaved edits
+    Loaded,
+    /// changed while there are unsaved edits here
+    Conflict,
+    /// removed or renamed away
+    Gone,
+}
+
 #[derive(Clone)]
 struct Snap {
     lines: Vec<String>,
     cursor: (usize, usize),
 }
 
-/// Screen column of char `c` in `line`, with tabs as four columns.
+/// Screen columns of a character: four for a tab, two for wide ones, none for
+/// combining marks, one for a control character (drawn as its picture).
+fn width(ch: char) -> usize {
+    match ch {
+        '\t' => TAB,
+        c if c.is_control() => 1,
+        c => unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
+    }
+}
+
+/// Screen column of char `c` in `line`.
 fn col_of(line: &str, c: usize) -> usize {
-    line.chars().take(c).map(|ch| if ch == '\t' { TAB } else { 1 }).sum()
+    line.chars().take(c).map(width).sum()
 }
 
 /// The char at screen column `x` of `line`.
 fn char_at(line: &str, x: usize) -> usize {
     let mut col = 0;
     for (i, ch) in line.chars().enumerate() {
-        let w = if ch == '\t' { TAB } else { 1 };
+        let w = width(ch);
         if col + w > x {
             return i;
         }
         col += w;
     }
     line.chars().count()
+}
+
+/// File bytes as text, and whether they were not UTF-8. Such a file is read as
+/// Latin-1, one character per byte, so saving writes back the same bytes.
+pub fn decode(bytes: &[u8]) -> (String, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => (t.to_string(), false),
+        Err(_) => (bytes.iter().map(|&b| b as char).collect(), true),
+    }
+}
+
+/// The lines of a file, and whether every line break is CR LF. In a file that
+/// mixes both kinds, a CR stays in its line (drawn as ␍) and is saved as it was.
+fn split(text: &str) -> (Vec<String>, bool) {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // what follows the last line break: a last line without one, or nothing
+    let last = lines.pop().filter(|l| !l.is_empty());
+    let crlf = !lines.is_empty() && lines.iter().all(|l| l.ends_with('\r'));
+    let cut = |l: &str| if crlf { l[..l.len() - 1].to_string() } else { l.to_string() };
+    (lines.iter().map(|l| cut(l)).chain(last.map(String::from)).collect(), crlf)
 }
 
 impl Editor {
@@ -86,10 +153,9 @@ impl Editor {
         if bytes.contains(&0) {
             anyhow::bail!("{} is a binary file", path.display());
         }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let crlf = text.contains("\r\n");
+        let (text, latin1) = decode(&bytes);
         let final_newline = text.ends_with('\n') || text.is_empty();
-        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let (lines, crlf) = split(&text);
         let mut ta = TextArea::new(if lines.is_empty() { vec![String::new()] } else { lines });
         ta.set_max_histories(1000);
         // a file indented with tabs keeps tabs
@@ -99,13 +165,12 @@ impl Editor {
         ta.set_tab_length(TAB as u8);
         let saved = ta.lines().to_vec();
         Ok(Editor {
-            insert: false,
-            pending: None,
-            visual: false,
+            typing: true,
             path: path.clone(),
             ta,
             saved,
             crlf,
+            latin1,
             final_newline,
             top: 0,
             left: 0,
@@ -114,6 +179,8 @@ impl Editor {
             mark: vec![],
             marked: vec![],
             mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            warned: None,
+            gone: false,
             area: Rect::default(),
             gutter: 0,
             dragging: false,
@@ -132,7 +199,7 @@ impl Editor {
     }
 
     pub fn dirty(&self) -> bool {
-        self.ta.lines() != self.saved.as_slice()
+        self.gone || self.ta.lines() != self.saved.as_slice()
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -144,7 +211,14 @@ impl Editor {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&self.path, text)?;
+        let bytes = if self.latin1 {
+            let byte = |c: char| u8::try_from(c as u32).map_err(|_| anyhow::anyhow!("{} is not UTF-8 text, so {c} cannot be saved in it", self.name()));
+            text.chars().map(byte).collect::<Result<Vec<u8>>>()?
+        } else {
+            text.into_bytes()
+        };
+        std::fs::write(&self.path, bytes)?;
+        self.gone = false;
         self.saved = self.ta.lines().to_vec();
         self.base = git_base(&self.path);
         self.marked.clear();
@@ -152,36 +226,71 @@ impl Editor {
         Ok(())
     }
 
-    /// Reads the file again when another program changed it and there are
-    /// no unsaved edits here. Returns whether it did.
-    pub fn reload_if_changed(&mut self) -> bool {
-        let now = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if now == self.mtime || self.dirty() {
-            return false;
-        }
-        let Ok(mut fresh) = Editor::open(self.path.clone()) else { return false };
+    /// Whether another program wrote or removed the file since it was
+    /// read or saved here.
+    pub fn changed_on_disk(&self) -> bool {
+        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime
+    }
+
+    /// Reads the file again, dropping unsaved edits. The cursor stays.
+    pub fn reload(&mut self) -> Result<()> {
+        let mut fresh = Editor::open(self.path.clone())?;
         let c = self.ta.cursor();
-        fresh.ta.move_cursor(CursorMove::Jump(c.0 as u16, c.1 as u16));
+        jump(&mut fresh.ta, (c.0, c.1));
         fresh.top = self.top;
+        fresh.typing = self.typing;
         *self = fresh;
-        true
+        Ok(())
+    }
+
+    /// Follows a change another program made to the file. Without unsaved
+    /// edits the file is read again; with them the text here stays.
+    pub fn disk_change(&mut self) -> Disk {
+        let now = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if now == self.mtime {
+            return Disk::Same;
+        }
+        if now.is_none() {
+            // the text stays, and counts as unsaved so closing asks
+            self.mtime = None;
+            self.gone = true;
+            return Disk::Gone;
+        }
+        // edits made here; a file that only went missing and came back is read again
+        if self.ta.lines() != self.saved.as_slice() {
+            // said once per change; undoing the edits here loads the file after all
+            let told = now == self.warned;
+            self.warned = now;
+            return if told { Disk::Same } else { Disk::Conflict };
+        }
+        if self.reload().is_ok() { Disk::Loaded } else { Disk::Same }
     }
 
     pub fn goto_line(&mut self, line: usize) {
         self.ta.cancel_selection();
-        self.ta.move_cursor(CursorMove::Jump(line.saturating_sub(1).min(u16::MAX as usize) as u16, 0));
+        jump(&mut self.ta, (line.saturating_sub(1), 0));
         let h = self.area.height.max(1) as usize;
         self.top = self.ta.cursor().0.saturating_sub(h / 3);
     }
 
     /// Moves the cursor, extending the selection when shift is held.
     pub fn go(&mut self, m: CursorMove, shift: bool) {
+        self.select(shift);
+        self.ta.move_cursor(m);
+    }
+
+    /// `go` to a row and column.
+    fn go_to(&mut self, to: (usize, usize), shift: bool) {
+        self.select(shift);
+        jump(&mut self.ta, to);
+    }
+
+    fn select(&mut self, shift: bool) {
         if shift && !self.ta.is_selecting() {
             self.ta.start_selection();
         } else if !shift && self.ta.is_selecting() {
             self.ta.cancel_selection();
         }
-        self.ta.move_cursor(m);
     }
 
     fn selected_text(&mut self) -> Option<String> {
@@ -252,6 +361,15 @@ impl Editor {
         found
     }
 
+    /// Marks every `text` in the file and moves to the first one at or after
+    /// the cursor. A capital in `text` makes the case count, as in the search.
+    pub fn show_match(&mut self, text: &str) {
+        let any_case = if text.chars().any(char::is_uppercase) { "" } else { "(?i)" };
+        let _ = self.ta.set_search_pattern(format!("{any_case}{}", regex::escape(text)));
+        self.ta.search_forward(true);
+        self.ta.cancel_selection();
+    }
+
     /// Editing keys. Returns false for keys the editor does not use, so the
     /// window can handle them.
     fn snap(&self) -> Snap {
@@ -264,7 +382,7 @@ impl Editor {
         ta.set_hard_tab_indent(self.ta.hard_tab_indent());
         ta.set_tab_length(TAB as u8);
         ta.set_yank_text(self.ta.yank_text());
-        ta.move_cursor(CursorMove::Jump(s.cursor.0 as u16, s.cursor.1 as u16));
+        jump(&mut ta, (s.cursor.0, s.cursor.1));
         self.ta = ta;
         self.last_kind = 0;
     }
@@ -359,7 +477,7 @@ impl Editor {
                 // first press goes to the indent, a second to the line start
                 let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
                 let indent = self.ta.lines()[r].chars().take_while(|c| c.is_whitespace()).count();
-                self.go(CursorMove::Jump(r as u16, if c == indent { 0 } else { indent as u16 }), shift);
+                self.go_to((r, if c == indent { 0 } else { indent }), shift);
             }
             KeyCode::End => self.go(CursorMove::End, shift),
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -367,7 +485,7 @@ impl Editor {
                 let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
                 let to = (r as i32 + d).clamp(0, self.ta.lines().len() as i32 - 1);
                 self.top = (self.top as i32 + d).max(0) as usize;
-                self.go(CursorMove::Jump(to as u16, c as u16), shift);
+                self.go_to((to as usize, c), shift);
             }
             // Ghostty sends ctrl+backspace as ctrl+w
             KeyCode::Backspace if ctrl || alt => drop(self.ta.delete_word()),
@@ -393,7 +511,7 @@ impl Editor {
                 let lead = if lead == 0 && self.ta.lines()[r].starts_with('\t') { 1 } else { lead };
                 self.ta.move_cursor(CursorMove::Head);
                 self.ta.delete_str(lead);
-                self.ta.move_cursor(CursorMove::Jump(r as u16, c.saturating_sub(lead) as u16));
+                jump(&mut self.ta, (r, c.saturating_sub(lead)));
             }
             KeyCode::Char(c) if !ctrl && !alt || (ctrl && alt) => {
                 if self.ta.is_selecting() {
@@ -420,7 +538,7 @@ impl Editor {
         self.ta.select_all();
         self.ta.cut();
         self.ta.insert_str(lines.join("\n"));
-        self.ta.move_cursor(CursorMove::Jump(to as u16, c as u16));
+        jump(&mut self.ta, (to as usize, c));
     }
 
     pub fn mouse(&mut self, m: MouseEvent) {
@@ -455,13 +573,13 @@ impl Editor {
                 let double = self.last_click.is_some_and(|(t, x, y)| x == m.column && y == m.row && t.elapsed().as_millis() < 400);
                 self.last_click = Some((std::time::Instant::now(), m.column, m.row));
                 self.ta.cancel_selection();
-                self.ta.move_cursor(CursorMove::Jump(r as u16, c as u16));
+                jump(&mut self.ta, (r, c));
                 if double {
                     // select the word
                     self.ta.move_cursor(CursorMove::WordBack);
                     let wb = self.ta.cursor();
                     if wb.0 != r {
-                        self.ta.move_cursor(CursorMove::Jump(r as u16, 0));
+                        jump(&mut self.ta, (r, 0));
                     }
                     self.ta.start_selection();
                     self.ta.move_cursor(CursorMove::WordEnd);
@@ -474,7 +592,7 @@ impl Editor {
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
                 let (r, c) = at(self);
-                self.ta.move_cursor(CursorMove::Jump(r as u16, c as u16));
+                jump(&mut self.ta, (r, c));
                 if m.row < a.y {
                     self.top = self.top.saturating_sub(1);
                 } else if m.row >= a.y + a.height {
@@ -514,7 +632,8 @@ impl Editor {
             }
         }
         self.mark = m;
-        self.marked = new.to_vec();
+        // keeps the allocations of the copy made last time
+        new.clone_into(&mut self.marked);
     }
 
     /// Draws the text and returns where the terminal cursor goes.
@@ -547,8 +666,7 @@ impl Editor {
         } else if ccol >= self.left + w.max(1) {
             self.left = ccol + 1 - w.max(1);
         }
-        let lines = self.ta.lines().to_vec();
-        self.colours.update(hl, &self.path.to_string_lossy(), &lines, self.top + h);
+        self.colours.update(hl, &self.path.to_string_lossy(), self.ta.lines(), self.top + h);
         self.marks();
         let sel = self.ta.selection_range();
         let pattern = self.ta.search_pattern().cloned();
@@ -577,16 +695,33 @@ impl Editor {
             let mut col = 0usize;
             let x0 = area.x + self.gutter;
             let spans: Vec<Span> = self.colours.colours.get(r).cloned().unwrap_or_else(|| vec![Span::raw(lines[r].replace('\t', "    "))]);
+            let mut last = None;
             'outer: for sp in &spans {
                 for ch in sp.content.chars() {
-                    if col >= self.left {
-                        let x = col - self.left;
-                        if x >= w {
-                            break 'outer;
+                    let ch = style::visible(ch);
+                    let cw = width(ch);
+                    let Some(x) = col.checked_sub(self.left) else {
+                        col += cw;
+                        continue;
+                    };
+                    if cw == 0 {
+                        // a combining mark joins the character before it
+                        if let Some(at) = last {
+                            let joined = format!("{}{ch}", buf[(at, row.y)].symbol());
+                            buf[(at, row.y)].set_symbol(&joined);
                         }
-                        buf[(x0 + x as u16, row.y)].set_char(ch).set_style(sp.style);
+                        continue;
                     }
-                    col += 1;
+                    if x + cw > w {
+                        break 'outer;
+                    }
+                    last = Some(x0 + x as u16);
+                    buf[(x0 + x as u16, row.y)].set_char(ch).set_style(sp.style);
+                    // the second cell of a wide character stays empty
+                    for extra in 1..cw {
+                        buf[(x0 + (x + extra) as u16, row.y)].reset();
+                    }
+                    col += cw;
                 }
             }
             let line = &lines[r];
@@ -664,7 +799,7 @@ fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
     if !out.status.success() {
         return Some(vec![]);
     }
-    Some(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect())
+    Some(split(&decode(&out.stdout).0).0)
 }
 
 #[cfg(test)]
@@ -679,5 +814,56 @@ mod tests {
         e.ta.move_cursor(ratatui_textarea::CursorMove::End);
         e.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(e.ta.lines()[0], "hello ");
+    }
+
+    #[test]
+    fn odd_files_are_saved_byte_for_byte() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::env::temp_dir().join(format!("kelp-odd-{}.txt", std::process::id()));
+        let cases: [&[u8]; 8] = [
+            b"caf\xe9 latin-1\nplain\n",
+            b"unix\ndos\r\nunix2\n",
+            b"all\r\ndos\r\n",
+            b"dos\r\nno final break",
+            b"\xef\xbb\xbfbyte-order mark\n",
+            b"no final break",
+            b"\n",
+            b"\n\n",
+        ];
+        for bytes in cases {
+            std::fs::write(&p, bytes).unwrap();
+            let mut e = super::Editor::open(p.clone()).unwrap();
+            // type a letter at the start and remove it, so the save writes the buffer
+            e.ta.insert_char('x');
+            e.ta.delete_char();
+            e.save().unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), bytes, "{:?}", String::from_utf8_lossy(bytes));
+        }
+        // Latin-1: é typed into the file is saved as the byte E9, and 文 is refused
+        std::fs::write(&p, b"caf\xe9\n").unwrap();
+        let mut e = super::Editor::open(p.clone()).unwrap();
+        assert_eq!(e.ta.lines()[0], "café");
+        e.ta.insert_char('é');
+        e.save().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"\xe9caf\xe9\n");
+        e.ta.insert_char('文');
+        assert!(e.save().is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"\xe9caf\xe9\n");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_cursor_reaches_lines_past_65535() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::env::temp_dir().join(format!("kelp-long-{}.txt", std::process::id()));
+        std::fs::write(&p, "  ab\n".repeat(70_000)).unwrap();
+        let mut e = super::Editor::open(p.clone()).unwrap();
+        e.goto_line(69_000);
+        assert_eq!(e.ta.cursor().0, 68_999);
+        // Home and End stay on the line
+        e.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!((e.ta.cursor().0, e.ta.cursor().1), (68_999, 2));
+        let _ = std::fs::remove_file(&p);
     }
 }

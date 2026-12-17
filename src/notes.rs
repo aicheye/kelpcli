@@ -22,6 +22,10 @@ pub struct Note {
     /// moves to where these lines are now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchor: Vec<String>,
+    /// the line no longer reads as it did when the note was added: it was
+    /// edited or removed. Worked out on load, not saved.
+    #[serde(skip)]
+    pub stale: bool,
 }
 
 impl Note {
@@ -88,6 +92,11 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// A file's text as the editor and the diff show it: Latin-1 when it is not UTF-8.
+pub fn read(path: &Path) -> Option<String> {
+    Some(crate::edit::decode(&std::fs::read(path).ok()?).0)
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let gd = git_dir(dir)?;
@@ -119,7 +128,28 @@ impl Store {
             Ok(t) => serde_json::from_str(&t).with_context(|| format!("reading {}", self.path.display()))?,
             Err(_) => vec![],
         };
+        self.mark_stale();
         Ok(())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Sets `stale` on notes whose line has other text now. Blank lines
+    /// and the old side are not followed, so they are never stale.
+    fn mark_stale(&mut self) {
+        let mut files: std::collections::HashMap<String, Option<String>> = Default::default();
+        for n in &mut self.notes {
+            n.stale = false;
+            let [_, text, _] = n.anchor.as_slice() else { continue };
+            if n.side != "new" || text.trim().is_empty() {
+                continue;
+            }
+            let file = files.entry(n.file.clone()).or_insert_with(|| read(&self.root.join(&n.file)));
+            let now = file.as_deref().and_then(|t| t.lines().nth((n.line as usize).saturating_sub(1)));
+            n.stale = now.is_none_or(|l| l.trim() != text.trim());
+        }
     }
 
     /// Reloads when another process wrote the file. Returns whether it did.
@@ -152,7 +182,7 @@ impl Store {
             if n.side != "new" {
                 continue;
             }
-            let text = files.entry(n.file.clone()).or_insert_with(|| std::fs::read_to_string(self.root.join(&n.file)).ok());
+            let text = files.entry(n.file.clone()).or_insert_with(|| read(&self.root.join(&n.file)));
             let Some(text) = text else { continue };
             let lines: Vec<&str> = text.lines().collect();
             // a note from before notes kept their line's text: start following from here
@@ -168,6 +198,7 @@ impl Store {
                     moved = true;
                 }
         }
+        self.mark_stale();
         if moved {
             self.save()?;
         }
@@ -178,11 +209,10 @@ impl Store {
     pub fn add(&mut self, mut note: Note) -> Result<String> {
         self.reload()?;
         if note.side == "new" && note.anchor.is_empty()
-            && let Ok(text) = std::fs::read_to_string(self.root.join(&note.file)) {
+            && let Some(text) = read(&self.root.join(&note.file)) {
                 note.anchor = around(&text.lines().collect::<Vec<_>>(), note.line);
             }
-        let next = self.notes.iter().filter_map(|n| n.id.trim_start_matches('n').parse::<u32>().ok()).max().unwrap_or(0) + 1;
-        note.id = format!("n{next}");
+        note.id = self.next_id();
         let id = note.id.clone();
         self.notes.push(note);
         self.save()?;
@@ -194,13 +224,40 @@ impl Store {
         let Some(p) = self.notes.iter().find(|n| n.id == parent).cloned() else { bail!("no note {parent}") };
         // replies hang off the first note of the thread
         let root = p.parent.clone().unwrap_or(p.id.clone());
-        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), ..p })
+        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), stale: false, ..p })
     }
 
     /// Removes a note and, for the first note of a thread, its replies.
-    pub fn remove(&mut self, id: &str) -> Result<()> {
+    /// Returns what it removed, for undo.
+    pub fn remove(&mut self, id: &str) -> Result<Vec<Note>> {
         self.reload()?;
-        self.notes.retain(|n| n.id != id && n.parent.as_deref() != Some(id));
+        let (gone, kept) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.id == id || n.parent.as_deref() == Some(id));
+        self.notes = kept;
+        self.save()?;
+        Ok(gone)
+    }
+
+    /// Puts removed notes back, with the ids they had.
+    fn next_id(&self) -> String {
+        let last = self.notes.iter().filter_map(|n| n.id.trim_start_matches('n').parse::<u32>().ok()).max().unwrap_or(0);
+        format!("n{}", last + 1)
+    }
+
+    pub fn restore(&mut self, notes: Vec<Note>) -> Result<()> {
+        self.reload()?;
+        // an id given to another note since the delete: the note returns under a new id, with its replies
+        let mut renamed: Vec<(String, String)> = vec![];
+        for mut n in notes {
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| n.parent.as_deref() == Some(old)) {
+                n.parent = Some(new.clone());
+            }
+            if self.notes.iter().any(|x| x.id == n.id) {
+                let id = self.next_id();
+                renamed.push((std::mem::replace(&mut n.id, id.clone()), id));
+            }
+            self.notes.push(n);
+        }
+        self.mark_stale();
         self.save()
     }
 
@@ -245,5 +302,34 @@ mod tests {
         assert_eq!(find_line(&moved, 6, &anchor), Some(3));
         // a blank line is too common to follow
         assert_eq!(find_line(&after, 2, &around(&["a", "", "b"], 2)), None);
+    }
+
+    #[test]
+    fn a_restored_note_keeps_its_replies_when_its_id_was_given_away() {
+        let dir = std::env::temp_dir().join(format!("kelp-notes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let note = |body: &str, parent: Option<&str>| super::Note {
+            id: String::new(),
+            file: "a.txt".into(),
+            side: "old".into(),
+            line: 1,
+            body: body.into(),
+            author: "user".into(),
+            parent: parent.map(String::from),
+            anchor: vec![],
+            stale: false,
+        };
+        let mut s = super::Store { path: dir.join("notes.json"), notes: vec![], mtime: None, root: dir.clone() };
+        let first = s.add(note("first", None)).unwrap();
+        s.add(note("its reply", Some(&first))).unwrap();
+        let gone = s.remove(&first).unwrap();
+        assert_eq!(gone.len(), 2);
+        // the next note takes the id the deleted one had
+        assert_eq!(s.add(note("another", None)).unwrap(), first);
+        s.restore(gone).unwrap();
+        let back = s.notes.iter().find(|n| n.body == "first").unwrap();
+        assert_ne!(back.id, first);
+        assert_eq!(s.notes.iter().find(|n| n.body == "its reply").unwrap().parent.as_deref(), Some(back.id.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

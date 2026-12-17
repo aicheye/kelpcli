@@ -67,6 +67,9 @@ pub struct App {
     /// file quits. Switching to Files or Changes (1, 2) ends it.
     solo: bool,
     find_text: String,
+    /// the last search in all files, and the row of the result opened last
+    search_text: String,
+    search_row: usize,
     undo: Vec<files::Undo>,
     git_undos: Vec<actions::GitUndo>,
     /// which list each undo step is in, newest last: true for git
@@ -88,11 +91,15 @@ pub struct App {
     store: notes::Store,
     /// the selection last written for the agent hooks, so it is written once per change
     shared: Option<ide::Selection>,
-    /// what this window wrote to selection.json, so it removes only its own
-    shared_raw: String,
+    /// the selection file and what this window wrote to it, so it removes
+    /// only its own; shared with the thread that cleans up after a kill
+    shared_file: std::sync::Arc<std::sync::Mutex<Option<(PathBuf, String)>>>,
     state: git::RepoState,
-    /// recent commits for the git pane: (hash, subject)
-    recent: Vec<(String, String)>,
+    /// the newest commits and all stashes, for the git pane
+    recent: Vec<git::Commit>,
+    stashes: Vec<git::Stash>,
+    /// the git pane row under the mouse: its stage button shows
+    git_hover: Option<usize>,
     git_rows: Vec<changes::GitRow>,
     git_sel: usize,
     git_scroll: usize,
@@ -129,14 +136,23 @@ pub struct App {
     message_at: Instant,
     /// working tree state at the last load, to reload when it changes
     fingerprint: String,
+    /// set by `show`: the next reload loads a diff other than the one on screen
+    other_diff: bool,
     checked: Instant,
+    /// Time between checks for changes made outside kelp.
+    check_every: Duration,
     ticked: Instant,
     /// a drag in the diff that selects lines
     diff_drag: bool,
     cursor_bar: bool,
     quit: bool,
+    /// the commit message of a commit that failed or was cancelled
+    draft: Option<String>,
+    /// the git pane's selected row and what it was, to follow it when rows change
+    git_key: Option<(usize, changes::GitKey)>,
 }
 
+#[derive(Clone)]
 pub enum InputKind {
     Note { anchor: Option<(String, &'static str, u32)>, reply_to: Option<String> },
     /// `from`: the commit or branch it starts at; None is HEAD
@@ -153,16 +169,23 @@ pub enum InputKind {
     GoTo,
     Find,
     GoLine,
+    /// text to look for in all files
+    Search,
 }
 
 /// A text box drawn where its action happens: under the line or file it
 /// is about, or over the commit box.
+#[derive(Clone)]
 struct Input {
     kind: InputKind,
     text: String,
     /// cursor position in chars
     pos: usize,
     at: Rect,
+    /// the text is the last search, put in by kelp: typing replaces it
+    fresh: bool,
+    /// the search text has no match
+    missed: bool,
 }
 
 impl App {
@@ -170,15 +193,17 @@ impl App {
         if !self.in_git {
             return Ok(());
         }
-        let (mode, cursor, scroll) = (self.diff.mode, self.diff.cursor, self.diff.scroll);
+        let mode = self.diff.mode;
+        // the cursor and the selection stay on their lines, not their row numbers;
+        // another diff (a commit, a stash) opens at its top instead
+        let keep = !std::mem::take(&mut self.other_diff);
+        let cursor = self.diff.mark(self.diff.cursor).filter(|_| keep);
+        let anchor = self.diff.anchor.and_then(|a| self.diff.mark(a)).filter(|_| keep);
         let folded = std::mem::take(&mut self.diff.folded);
         self.state = git::state();
         self.fingerprint = git::fingerprint();
-        self.recent = git::git(&["log", "-30", "--format=%H\t%s"])
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('\t').map(|(h, s)| (h.to_string(), s.to_string())))
-            .collect();
+        self.recent = git::recent(self.state.remote);
+        self.stashes = git::stashes();
         let mut d = Diff::new(git::load(&self.args)?, style::Tints::detect_cached());
         if d.mode != mode {
             d.toggle_mode();
@@ -186,15 +211,31 @@ impl App {
         // files changed: notes move with the lines they are on
         let _ = self.store.follow_lines();
         d.notes = self.store.notes.clone();
-        d.keep_folds(folded);
-        d.cursor = cursor;
-        d.scroll = scroll;
-        // a reload keeps the selection and the mouse position
-        d.anchor = self.diff.anchor;
-        d.visual = self.diff.visual;
-        d.hover = self.diff.hover;
+        // a folded file that changed since it was folded is open again: say which
+        let opened = d.keep_folds(folded);
+        if self.args.is_empty() && !opened.is_empty() {
+            let names: Vec<&str> = opened.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+            let more = if opened.len() > 3 { format!(" and {} more", opened.len() - 3) } else { String::new() };
+            self.toast(format!("Changed since you folded it: {}{more}", names.join(", ")), false);
+        }
+        // a conflicted file that was fixed reads differently: its markers are gone
+        for f in d.files.iter().filter(|f| f.status == 'U') {
+            let text = std::fs::read(PathBuf::from(&self.state.root).join(&f.path)).unwrap_or_default();
+            if !text.split(|b| *b == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ")) {
+                d.unmarked.insert(f.path.clone());
+            }
+        }
         d.height = self.diff.height;
-        d.move_cursor(0);
+        d.set_width(self.diff.width());
+        d.set_split(self.diff_split);
+        // a reload keeps the selection and the mouse position
+        d.anchor = anchor.map(|a| d.find(&a));
+        d.visual = self.diff.visual && d.anchor.is_some();
+        d.hover = self.diff.hover;
+        d.left = self.diff.left;
+        if let Some(c) = cursor {
+            d.restore(&c);
+        }
         self.diff = d;
         Ok(())
     }
@@ -224,8 +265,10 @@ impl App {
     fn show(&mut self, args: Vec<String>) -> Result<()> {
         if args != self.args {
             self.args = args;
+            self.other_diff = true;
             self.diff.cursor = 0;
             self.diff.scroll = 0;
+            self.diff.left = 0;
             self.diff.folded.clear();
             self.diff.anchor = None;
             self.diff.visual = false;
@@ -353,15 +396,12 @@ impl App {
                 // the time makes picking the same lines again a new selection
                 let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                 let v = serde_json::json!({ "path": s.path, "start": s.start.0 + 1, "end": s.end.0 + 1, "text": s.text, "at": at });
-                self.shared_raw = v.to_string();
+                let raw = v.to_string();
                 let _ = std::fs::create_dir_all(file.parent().unwrap());
-                let _ = std::fs::write(&file, &self.shared_raw);
+                let _ = std::fs::write(&file, &raw);
+                *self.shared_file.lock().unwrap() = Some((file, raw));
             }
-            // another kelp window on this repo may have written a newer selection since
-            None if std::fs::read_to_string(&file).is_ok_and(|t| t == self.shared_raw) => {
-                let _ = std::fs::remove_file(&file);
-            }
-            None => {}
+            None => remove_own(&self.shared_file),
         }
         self.shared = sel;
     }
@@ -411,6 +451,19 @@ impl App {
         self.picker = Some(Picker::menu(items, a.x + a.width / 2 - 15, a.y + 2).titled(format!(" Save changes to {name}? ")));
     }
 
+    /// Asks which text to keep when the file changed on disk under
+    /// unsaved edits. `save` runs when the edits here win.
+    fn ask_overwrite(&mut self, save: Act) {
+        let name = self.editor.as_ref().map(|e| e.name()).unwrap_or_default();
+        let items = vec![
+            item("Cancel, save nothing", "esc", Act::Nothing),
+            item("Save my edits over the file on disk", "", Act::Confirmed(Box::new(save))),
+            item("Load the file from disk, lose my edits", "", Act::ReloadFile),
+        ];
+        let a = self.editor.as_ref().map_or(Rect::default(), |e| e.area);
+        self.picker = Some(Picker::menu(items, a.x + (a.width / 2).saturating_sub(22), a.y + 2).titled(format!(" {name} changed on disk ")));
+    }
+
     fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.message = Some((text.into(), error));
         self.message_at = Instant::now();
@@ -427,15 +480,34 @@ impl App {
                 let done = done.clone();
                 self.job = None;
                 match res {
-                    Ok(s) => self.toast(format!("{done}: {s}").trim_end_matches(": ").to_string(), false),
+                    Ok(s) if s.contains("resulted in conflicts") => {
+                        self.toast("Pulled, but your changes clash with what came in. Fix the conflicts (e), then mark them resolved (s). The stash keeps a copy of your changes", true);
+                    }
+                    Ok(s) => {
+                        if done == "Committed" {
+                            self.draft = None;
+                        }
+                        self.toast(format!("{done}: {s}").trim_end_matches(": ").to_string(), false)
+                    }
+                    Err(e) if done == "Committed" => self.toast(format!("{e} (your message is kept: press C)"), true),
+                    // git refuses to pull over uncommitted changes to the same files
+                    Err(e) if done == "Pulled" && e.contains("Your local changes") => {
+                        let files = e.split_once(": ").map_or("your files", |(_, f)| f);
+                        self.ask(format!("Stash your changes, pull, and put them back? The pull changes {files} too"), Act::PullCarry);
+                    }
                     Err(e) => self.toast(e, true),
                 }
                 self.reload()?;
                 self.browse.load();
             }
-        if self.editor.as_mut().is_some_and(|e| e.reload_if_changed()) {
-            let name = self.editor.as_ref().unwrap().name();
-            self.toast(format!("{name} changed on disk; loaded it again"), false);
+        if let Some(e) = self.editor.as_mut() {
+            let name = e.name();
+            match e.disk_change() {
+                edit::Disk::Same => {}
+                edit::Disk::Loaded => self.toast(format!("{name} changed on disk; loaded it again"), false),
+                edit::Disk::Conflict => self.toast(format!("{name} changed on disk and has unsaved edits here; saving asks which to keep"), true),
+                edit::Disk::Gone => self.toast(format!("{name} was removed on disk; saving writes it again"), true),
+            }
         }
         if let Some((_, err)) = &self.message {
             let keep = if *err { 8 } else { 4 };
@@ -443,8 +515,8 @@ impl App {
                 self.message = None;
             }
         }
-        if self.checked.elapsed() >= Duration::from_secs(1) && self.job.is_none() {
-            self.checked = Instant::now();
+        if self.checked.elapsed() >= self.check_every && self.job.is_none() {
+            let began = Instant::now();
             match self.view {
                 View::Files | View::Edit => self.browse.refresh(),
                 View::Changes => {
@@ -453,6 +525,9 @@ impl App {
                     }
                 }
             }
+            // keys wait while this runs: in a large repository it takes at most a tenth of the time
+            self.check_every = (began.elapsed() * 10).max(Duration::from_secs(1));
+            self.checked = Instant::now();
         }
         Ok(())
     }
@@ -499,9 +574,34 @@ impl App {
                 let below = if reply_to.is_some() { below + self.diff.note_rows_below() } else { below };
                 Rect { x: self.diff_area.x + x, y: self.diff_area.y + below, width: w, height: 3 }
             }
+            // where the list of results opens
+            InputKind::Search => {
+                let w = crossterm::terminal::size().map_or(80, |s| s.0);
+                let width = 64.min(w.saturating_sub(4));
+                Rect { x: (w - width) / 2, y: 2, width, height: 3 }
+            }
             _ => self.anchor(),
         };
-        self.input = Some(Input { kind, text, pos, at });
+        let fresh = matches!(kind, InputKind::Find | InputKind::Search) && !text.is_empty();
+        self.input = Some(Input { kind, text, pos, at, fresh, missed: false });
+    }
+
+    /// Lists the lines that hold `text`, in the repository or, outside one, under the folder open in Files.
+    fn search(&mut self, text: &str) -> Result<()> {
+        const LIMIT: usize = 2000;
+        let dir = if self.in_git { PathBuf::from(&self.state.root) } else { self.browse.cwd.clone() };
+        let (hits, more) = git::search(&dir, text, self.in_git, LIMIT)?;
+        let again = self.search_text == text;
+        self.search_text = text.to_string();
+        if hits.is_empty() {
+            anyhow::bail!("No file has \"{text}\"");
+        }
+        let files = hits.iter().map(|h| &h.0).collect::<std::collections::HashSet<_>>().len();
+        let count = if more { format!("the first {LIMIT} lines") } else { format!("{} in {}", plural(hits.len(), "line"), plural(files, "file")) };
+        let items = hits.iter().enumerate().map(|(i, (path, line, shown))| item(format!("{path}:{line}  {shown}"), "", Act::OpenMatch(dir.join(path), *line, i))).collect();
+        let row = if again { self.search_row } else { 0 };
+        self.picker = Some(Picker::new(format!(" \"{text}\": {count} "), items).placeholder("type to narrow these").footer("Open: enter").at_row(row));
+        Ok(())
     }
 
     /// Asks a yes/no question in a small box at the item it is about.
@@ -527,27 +627,14 @@ impl App {
     fn submit(&mut self, inp: Input) -> Result<()> {
         let text = inp.text.trim();
         if let InputKind::GoLine = inp.kind {
-            // vim's commands: a line number, w, q, wq, x, q!
-            let text = text.trim_start_matches(':');
-            if let (Some(e), Ok(n)) = (self.editor.as_mut(), text.parse::<usize>()) {
-                e.goto_line(n);
+            if text.is_empty() {
                 return Ok(());
             }
-            return match text {
-                "w" => self.act(Act::Save),
-                "q" => self.act(Act::CloseEditor),
-                "wq" | "x" => self.act(Act::SaveThen(Box::new(Act::CloseEditor))),
-                "q!" => self.act(Act::DiscardThen(Box::new(Act::Nothing))),
-                "qa" | "qa!" | "wqa" => self.act(Act::Quit),
-                "" => Ok(()),
-                // :e <path> opens or creates a file beside the one open
-                e if e.starts_with("e ") => {
-                    let name = e[2..].trim();
-                    let p = self.create_dir().join(name);
-                    if p.exists() { self.act(Act::EditFile(p, 1)) } else { self.files_submit(&InputKind::Create, name) }
-                }
-                other => anyhow::bail!("Unknown command :{other}. Try :w, :q, :wq, :q!, :e <file> or a line number"),
-            };
+            let n: usize = text.parse().map_err(|_| anyhow::anyhow!("Type a line number"))?;
+            if let Some(e) = self.editor.as_mut() {
+                e.goto_line(n);
+            }
+            return Ok(());
         }
         if matches!(inp.kind, InputKind::Filter | InputKind::Create | InputKind::Rename | InputKind::GoTo) {
             return if text.is_empty() { Ok(()) } else { self.files_submit(&inp.kind, text) };
@@ -555,13 +642,16 @@ impl App {
         if text.is_empty() {
             return Ok(());
         }
+        if let InputKind::Search = inp.kind {
+            return self.search(text);
+        }
         match inp.kind {
             InputKind::Note { reply_to: Some(id), .. } => {
                 self.store.reply(&id, "user", text)?;
             }
             InputKind::Note { anchor: Some((file, side, line)), .. } => {
                 let author = "user".into();
-                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![] };
+                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false };
                 self.store.add(n)?;
             }
             InputKind::NewBranch { from } => {
@@ -586,6 +676,7 @@ impl App {
                     git::run(&["add", "-A"])?;
                 }
                 let text = text.to_string();
+                self.draft = Some(text.clone());
                 self.job = Some((jobs::Job::git("Committing", &["commit", "-m", &text]), "Committed".into()));
             }
             InputKind::Amend => {
@@ -601,6 +692,12 @@ impl App {
     fn input_key(&mut self, k: KeyEvent) -> Result<()> {
         let Some(inp) = self.input.as_mut() else { return Ok(()) };
         let byte = |t: &str, p: usize| t.char_indices().nth(p).map_or(t.len(), |(i, _)| i);
+        // a character or a delete replaces the last search; any other key keeps it to change
+        let typed = matches!(k.code, KeyCode::Char(_)) && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if std::mem::take(&mut inp.fresh) && (typed || matches!(k.code, KeyCode::Backspace | KeyCode::Delete)) {
+            inp.text.clear();
+            inp.pos = 0;
+        }
         match k.code {
             KeyCode::Esc => {
                 if matches!(inp.kind, InputKind::Find)
@@ -608,8 +705,10 @@ impl App {
                         e.find("", false);
                     }
                 if matches!(inp.kind, InputKind::Filter) {
-                    self.browse.filter.clear();
-                    self.browse.apply_filter();
+                    self.browse.clear_filter();
+                }
+                if matches!(inp.kind, InputKind::Commit { .. }) {
+                    self.draft = Some(inp.text.clone()).filter(|t| !t.trim().is_empty());
                 }
                 self.input = None;
                 return Ok(());
@@ -618,19 +717,41 @@ impl App {
                 // enter finds the next match and keeps the box, as in desktop editors
                 let back = k.modifiers.contains(KeyModifiers::SHIFT);
                 let t = inp.text.clone();
-                if !self.find_next(&t, back, true) {
-                    self.toast(format!("No match for \"{t}\""), true);
-                }
+                // the box says "no match" itself: a toast would be drawn under it
+                let found = self.find_next(&t, back, true);
+                self.input.as_mut().unwrap().missed = !found;
                 return Ok(());
             }
             KeyCode::Down | KeyCode::Up if matches!(inp.kind, InputKind::Find) => {
                 let t = inp.text.clone();
-                self.find_next(&t, k.code == KeyCode::Up, true);
+                let found = self.find_next(&t, k.code == KeyCode::Up, true);
+                self.input.as_mut().unwrap().missed = !found;
                 return Ok(());
             }
             KeyCode::Enter => {
+                // an empty box stays open, so the keys typed next are not run as commands
+                let needs = match inp.kind {
+                    InputKind::Commit { .. } | InputKind::Amend => Some("a commit message"),
+                    InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree => Some("a branch name"),
+                    InputKind::Rename | InputKind::Create => Some("a name"),
+                    _ => None,
+                };
+                if let (Some(what), true) = (needs, inp.text.trim().is_empty()) {
+                    self.toast(format!("Type {what}, or press esc to cancel"), true);
+                    return Ok(());
+                }
                 let inp = self.input.take().unwrap();
-                return self.submit(inp);
+                // a name that is refused stays in the box, to be changed and tried again
+                let named = matches!(inp.kind, InputKind::Rename | InputKind::Create | InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree | InputKind::GoTo | InputKind::Search);
+                let back = named.then(|| inp.clone());
+                return match (self.submit(inp), back) {
+                    (Err(e), Some(back)) if self.input.is_none() && self.picker.is_none() => {
+                        self.input = Some(back);
+                        self.toast(format!("{e:#}"), true);
+                        Ok(())
+                    }
+                    (res, _) => res,
+                };
             }
             KeyCode::Left => inp.pos = inp.pos.saturating_sub(1),
             KeyCode::Right => inp.pos = (inp.pos + 1).min(inp.text.chars().count()),
@@ -680,7 +801,8 @@ impl App {
         if matches!(inp.kind, InputKind::Find) {
             self.find_text = inp.text.clone();
             let t = inp.text.clone();
-            self.find_next(&t, false, false);
+            let found = self.find_next(&t, false, false);
+            self.input.as_mut().unwrap().missed = !found && !t.is_empty();
         }
         Ok(())
     }
@@ -710,7 +832,8 @@ impl App {
             InputKind::Rename => "Rename".into(),
             InputKind::GoTo => "Go to folder".into(),
             InputKind::Find => "Find".into(),
-            InputKind::GoLine => "Command: line number, w, q, wq, q!, e <file>".into(),
+            InputKind::GoLine => "Go to line".into(),
+            InputKind::Search => "Search in all files".into(),
         }
     }
 
@@ -738,11 +861,17 @@ impl App {
                 Line::styled(
                     match inp.kind {
                         InputKind::Filter => " enter: keep | esc: clear ",
+                        InputKind::Find if inp.missed => " no match | esc: close ",
                         InputKind::Find => " next: enter | back: shift+enter ",
-                        InputKind::GoLine => " enter: run | esc: cancel ",
-                        _ => " enter: save | esc: cancel ",
+                        InputKind::GoLine => " enter: go | esc: cancel ",
+                        InputKind::Search => " enter: search | esc: cancel ",
+                        InputKind::Commit { .. } | InputKind::Amend => " enter: commit | esc: cancel ",
+                        InputKind::NewBranch { .. } | InputKind::NewWorktree | InputKind::Create => " enter: create | esc: cancel ",
+                        InputKind::Rename | InputKind::RenameBranch(_) => " enter: rename | esc: cancel ",
+                        InputKind::GoTo => " enter: go | esc: cancel ",
+                        InputKind::Note { .. } => " enter: save | esc: cancel ",
                     },
-                    style::chrome(),
+                    if inp.missed { Style::new().fg(style::DEL) } else { style::chrome() },
                 )
                 .right_aligned(),
             );
@@ -751,7 +880,9 @@ impl App {
         let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
         for (i, &(a, b)) in ranges.iter().skip(first).take(lines).enumerate() {
             let line: String = chars[a..b].iter().collect();
-            Line::raw(line).render(Rect { y: inner.y + i as u16, height: 1, ..inner }, buf);
+            // the last search shows as selected until a key keeps or replaces it
+            let st = if inp.fresh { Style::new().bg(style::SEL) } else { Style::new() };
+            Line::styled(line, st).render(Rect { y: inner.y + i as u16, height: 1, ..inner }, buf);
         }
         let (cy, cx) = (cur - first, inp.pos - ranges[cur].0);
         f.set_cursor_position((inner.x + cx as u16, inner.y + cy as u16));
@@ -798,14 +929,13 @@ impl App {
         if self.in_git {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(st.branch.clone(), style::focus()));
-            let mut ab = String::new();
+            // the colours of the Push and Pull buttons in the git pane
             if st.ahead > 0 {
-                ab += &format!(" ↑{}", st.ahead);
+                spans.push(Span::styled(format!(" ↑{}", st.ahead), Style::new().fg(style::MOD)));
             }
             if st.behind > 0 {
-                ab += &format!(" ↓{}", st.behind);
+                spans.push(Span::styled(format!(" ↓{}", st.behind), Style::new().fg(style::REMOTE)));
             }
-            spans.push(Span::styled(ab, style::chrome()));
             if let Some(op) = st.op {
                 let c = if st.conflicts > 0 { format!("{op}, {}", plural(st.conflicts, "conflict")) } else { format!("{op}, ready to continue") };
                 spans.push(Span::raw("  "));
@@ -816,13 +946,8 @@ impl App {
             View::Edit => self.editor.as_ref().map(|e| e.position()).unwrap_or_default(),
             View::Files => self.browse.status_line(),
             View::Changes if !self.in_git => String::new(),
-            View::Changes => {
-                let mut s = self.view_name();
-                if self.hpos > 0 || self.hpos + 1 < self.history.len() {
-                    s = format!("{s}  {}/{}", self.hpos + 1, self.history.len());
-                }
-                s
-            }
+            View::Changes if git::HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed) => format!("{}, whitespace hidden", self.view_name()),
+            View::Changes => self.view_name(),
         };
         // a connected Claude Code session sees what is selected here
         // the left part gets what the right part leaves, and loses its start
@@ -835,7 +960,8 @@ impl App {
             spans[0] = Span::styled(format!("…{p}"), spans[0].style);
         }
         Line::from(spans).render(Rect { width: room as u16, ..rest }, buf);
-        Line::styled(format!("{right} "), style::chrome()).right_aligned().render(rest, buf);
+        // the style is on the span: a styled line would give its grey to the whole row
+        Line::from(Span::styled(format!("{right} "), style::chrome())).right_aligned().render(rest, buf);
     }
 
     /// The bottom line: a mode word, the few keys that matter here, and the
@@ -846,23 +972,30 @@ impl App {
             View::Files => self.files_hints(),
             View::Changes if !self.in_git => ("CHANGES", vec![("1", "files")]),
             View::Changes => self.changes_hints(),
-            View::Edit if e.is_some_and(|e| e.insert) => ("INSERT", vec![("esc", "stop typing"), ("ctrl+s", "save")]),
-            View::Edit if e.is_some_and(|e| e.visual) => ("VISUAL", vec![("y", "copy"), ("d", "cut"), ("esc", "stop")]),
-            View::Edit => ("NORMAL", vec![("i", "type"), (":w", "save"), (":q", if self.solo { "quit" } else { "close" }), ("/", "find")]),
+            View::Edit if e.is_some_and(|e| e.typing) => ("EDIT", vec![("ctrl+s", "save"), ("esc", "stop typing"), ("ctrl+f", "find")]),
+            View::Edit => ("READ", vec![("enter", "type"), ("q", if self.solo { "quit" } else { "close file" }), ("/", "find"), ("esc", "back")]),
         };
-        keys.push(("?", "all keys"));
+        // while typing, ? is a letter
+        keys.push((if self.view == View::Edit && e.is_some_and(|e| e.typing) { "ctrl+p" } else { "?" }, "all keys"));
         let bold = Style::new().add_modifier(ratatui::style::Modifier::BOLD);
         let mut spans = vec![Span::styled(format!(" {mode} "), style::selected().add_modifier(ratatui::style::Modifier::BOLD)), Span::raw(" ")];
         // the right side: what git would commit, and whether Claude is connected
         let mut right = vec![];
         if self.in_git {
             let st = &self.state;
-            if st.staged + st.changed == 0 {
+            if st.conflicts > 0 {
+                right.push(Span::styled(plural(st.conflicts, "conflict"), Style::new().fg(style::DEL)));
+                right.push(Span::styled(format!("  +{} staged", st.staged), Style::new().fg(style::ADD)));
+                right.push(Span::styled(format!("  ~{} changed", st.changed), Style::new().fg(style::MOD)));
+            } else if st.staged + st.changed == 0 {
                 right.push(Span::styled("clean", style::chrome()));
             } else {
                 right.push(Span::styled(format!("+{} staged", st.staged), Style::new().fg(style::ADD)));
                 right.push(Span::styled(format!("  ~{} changed", st.changed), Style::new().fg(style::MOD)));
             }
+        }
+        if !self.stashes.is_empty() {
+            right.push(Span::styled(format!("  ≡{} stashed", self.stashes.len()), Style::new().fg(style::STASH)));
         }
         if self.ide.as_ref().is_some_and(|i| i.clients() > 0) {
             right.push(Span::styled("  ⧉ Claude", style::chrome()));
@@ -871,11 +1004,13 @@ impl App {
         let rw: usize = right.iter().map(|s| s.content.chars().count()).sum();
         let mut used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         let room = (r.width as usize).saturating_sub(rw + 1);
-        // keys that do not fit are dropped from the end, but ? always shows
+        // keys that do not fit are dropped from the end; the last one, "all keys", always shows
         let last = keys.len() - 1;
+        let width = |(k, label): &(&str, &str)| k.chars().count() + label.chars().count() + 3;
+        let kept = width(&keys[last]);
         for (i, (k, label)) in keys.into_iter().enumerate() {
-            let w = k.chars().count() + label.chars().count() + 3;
-            if used + w > room && i != last {
+            let w = width(&(k, label));
+            if used + w + kept > room && i != last {
                 continue;
             }
             spans.push(Span::styled(k, bold));
@@ -893,16 +1028,21 @@ impl App {
             (None, Some((m, e))) => (m.clone(), *e),
             _ => return,
         };
-        let text = format!(" {text} ");
-        let w = (text.chars().count() as u16 + 2).min(screen.width.saturating_sub(2)).max(10);
-        let r = Rect { x: screen.width.saturating_sub(w + 1), y: 1, width: w, height: 3 };
+        // a long message wraps, up to 5 lines, in at most 70 columns
+        let room = (screen.width.saturating_sub(6) as usize).clamp(6, 70);
+        let lines = textwrap::wrap(&text, room);
+        let lines = &lines[..lines.len().min(5)];
+        let w = lines.iter().map(|l| unicode_width::UnicodeWidthStr::width(l.as_ref())).max().unwrap_or(0) as u16 + 4;
+        let r = Rect { x: screen.width.saturating_sub(w + 1), y: 1, width: w.min(screen.width), height: (lines.len() as u16 + 2).min(screen.height.saturating_sub(1)) };
         Clear.render(r, buf);
         let border = if err { Style::new().fg(style::DEL) } else { style::chrome() };
         let block = Block::bordered().border_style(border);
         let inner = block.inner(r);
         block.render(r, buf);
         let st = if err { Style::new().fg(style::DEL) } else { Style::new() };
-        Line::styled(text, st).render(inner, buf);
+        for (i, l) in lines.iter().enumerate().take(inner.height as usize) {
+            Line::styled(format!(" {l}"), st).render(Rect { y: inner.y + i as u16, height: 1, ..inner }, buf);
+        }
     }
 
     fn draw(&mut self, f: &mut Frame) {
@@ -934,10 +1074,11 @@ impl App {
             }
         }
         self.draw_status(status, buf);
+        // a menu is drawn over a toast, since the menu is what takes the keys
+        self.draw_toast(area, buf);
         if let Some(p) = self.picker.as_mut() {
             p.render(area, buf);
         }
-        self.draw_toast(area, buf);
         if let Some(c) = cursor {
             f.set_cursor_position(c);
         }
@@ -956,11 +1097,19 @@ impl App {
             }
             Picked::Run(a) => {
                 self.picker = None;
-                if let Some(from) = self.picker_from.take() {
+                // a menu about the previewed item keeps the preview behind it
+                let menu = matches!(a, Act::CheckpointMenu(_) | Act::CommitMenu(_) | Act::StashMenu(_));
+                let from = if menu { None } else { self.picker_from.take() };
+                let previewed = from.as_ref().is_some_and(|f| *f != self.args);
+                if let Some(from) = &from {
                     // the list previewed other diffs; history starts from where it opened
-                    self.args = from;
+                    self.args = from.clone();
                 }
                 self.act(a)?;
+                // the action opened no other diff, so the pane leaves the preview too
+                if previewed && Some(&self.args) == from.as_ref() {
+                    self.reload()?;
+                }
             }
         }
         Ok(())
@@ -1031,159 +1180,75 @@ impl App {
                 }
                 return Ok(());
             }
-            KeyCode::Char('r') if ctrl && !self.editor.as_ref().is_some_and(|e| e.insert) => {
-                self.editor.as_mut().unwrap().redo();
-                return Ok(());
-            }
             _ => {
                 let e = self.editor.as_mut().unwrap();
-                if e.insert {
-                    // esc stops typing; the keys become commands again
-                    if k.code == KeyCode::Esc {
-                        e.insert = false;
-                        e.ta.cancel_selection();
-                    } else {
-                        e.key(k);
-                    }
-                    return Ok(());
+                if !e.typing {
+                    return self.command_key(k);
                 }
-                return self.normal_key(k);
+                // esc stops typing: the keys become commands, as on the other tabs
+                if k.code == KeyCode::Esc {
+                    e.typing = false;
+                    e.ta.cancel_selection();
+                } else {
+                    e.key(k);
+                }
+                return Ok(());
             }
         };
         self.act(act)
     }
 
-    /// Keys in the editor when not typing, a small part of vim: i to type,
-    /// hjkl to move, dd, yy, p, u, v, / and n, plus kelp's q and 1 2 3.
-    fn normal_key(&mut self, k: KeyEvent) -> Result<()> {
+    /// Keys in the editor after esc: the keys of the other tabs, enter to
+    /// type again, q to close the file.
+    fn command_key(&mut self, k: KeyEvent) -> Result<()> {
         use ratatui_textarea::CursorMove as M;
         let e = self.editor.as_mut().unwrap();
-        let KeyCode::Char(c) = k.code else {
-            match k.code {
-                KeyCode::Esc => {
-                    let had = e.visual || e.ta.selection_range().is_some_and(|(a, b)| a != b) || e.pending.is_some();
-                    e.visual = false;
-                    e.pending = None;
-                    e.ta.cancel_selection();
-                    if !had && !self.solo {
-                        // a second esc goes back; the file stays open in tab 3
-                        return self.act(Act::Mode(self.edit_from));
-                    }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let c = match k.code {
+            KeyCode::Esc => {
+                let had = e.ta.selection_range().is_some_and(|(a, b)| a != b);
+                e.ta.cancel_selection();
+                if !had && !self.solo {
+                    // a second esc goes back; the file stays open in tab 3
+                    return self.act(Act::Mode(self.edit_from));
                 }
-                KeyCode::Enter => e.go(M::Down, e.visual),
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown if e.visual => {
-                    let k = KeyEvent::new(k.code, k.modifiers | KeyModifiers::SHIFT);
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                e.typing = true;
+                return Ok(());
+            }
+            // undo, redo and select all work as when typing
+            KeyCode::Char('z' | 'Z' | 'y' | 'a') if ctrl => {
+                e.key(k);
+                return Ok(());
+            }
+            KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => c,
+            // so do arrows, page keys and shift selection; keys that change the text wait for enter
+            _ => {
+                if !matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Tab | KeyCode::BackTab) {
                     e.key(k);
                 }
-                // arrows, page keys and shift selection work as when typing
-                _ => {
-                    let edits = matches!(k.code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Tab | KeyCode::BackTab);
-                    if !edits {
-                        e.key(k);
-                    }
-                }
+                return Ok(());
             }
-            return Ok(());
         };
-        let pending = e.pending.take();
-        let v = e.visual;
-        match (pending, c) {
-            (Some('d'), 'd') => {
-                if let Some(t) = e.copy(true) {
-                    files::copy_to_clipboard(&t);
-                }
-            }
-            (Some('y'), 'y') => {
-                if let Some(t) = e.copy(false) {
-                    files::copy_to_clipboard(&t);
-                }
-            }
-            (Some('g'), 'g') => e.go(M::Top, v),
-            (_, 'd' | 'y') if v => {
-                if let Some(t) = e.copy(c == 'd') {
-                    files::copy_to_clipboard(&t);
-                }
-                e.visual = false;
-            }
-            (_, 'd' | 'y' | 'g') => e.pending = Some(c),
-            (_, 'i') => e.insert = true,
-            (_, 'a') => {
-                e.go(M::Forward, false);
-                e.insert = true;
-            }
-            (_, 'A') => {
-                e.go(M::End, false);
-                e.insert = true;
-            }
-            (_, 'I') => {
-                e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-                e.insert = true;
-            }
-            (_, 'o' | 'O') => {
-                if c == 'O' {
-                    e.go(M::Up, false);
-                }
-                e.go(M::End, false);
-                e.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                e.insert = true;
-            }
-            (_, 'h') => e.go(M::Back, v),
-            (_, 'j') => e.go(M::Down, v),
-            (_, 'k') => e.go(M::Up, v),
-            (_, 'l') => e.go(M::Forward, v),
-            (_, 'w') => e.go(M::WordForward, v),
-            (_, 'b') => e.go(M::WordBack, v),
-            (_, 'e') => e.go(M::WordEnd, v),
-            (_, '0') => e.go(M::Head, v),
-            (_, '$') => e.go(M::End, v),
-            (_, '^') => {
-                e.key(KeyEvent::new(KeyCode::Home, if v { KeyModifiers::SHIFT } else { KeyModifiers::NONE }));
-            }
-            (_, 'G') => e.go(M::Bottom, v),
-            (_, 'x') => {
-                e.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-            }
-            (_, 'u') => e.undo(),
-            (_, 'p') => {
-                // whole lines go below the cursor line, other text after the cursor
-                let y = e.ta.yank_text();
-                if y.ends_with('\n') {
-                    e.go(M::End, false);
-                    e.paste_text(&format!("\n{}", y.trim_end_matches('\n')));
-                } else {
-                    e.go(M::Forward, false);
-                    e.paste_text(&y);
-                }
-            }
-            (_, 'v') => {
-                e.visual = !v;
-                if e.visual {
-                    e.ta.start_selection();
-                } else {
-                    e.ta.cancel_selection();
-                }
-            }
-            (_, 'V') => {
-                e.ta.cancel_selection();
-                e.go(M::Head, false);
-                e.ta.start_selection();
-                e.go(M::End, false);
-                e.visual = true;
-            }
-            (_, 'n') => {
+        match c {
+            'i' | 'e' => e.typing = true,
+            'j' => e.go(M::Down, false),
+            'k' => e.go(M::Up, false),
+            'g' => e.go(M::Top, false),
+            'G' => e.go(M::Bottom, false),
+            'u' => e.undo(),
+            'n' | 'N' => {
                 let t = self.find_text.clone();
-                e.find(&t, false);
+                e.find(&t, c == 'N');
             }
-            (_, 'N') => {
-                let t = self.find_text.clone();
-                e.find(&t, true);
-            }
-            (_, '/') => return self.act(Act::Find),
-            (_, ':') => return self.act(Act::GoToLine),
-            (_, 'q') => return self.act(Act::Quit),
-            // capitals act on the whole repository, as on the other tabs; A stays vim's append
-            (_, c @ ('C' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W')) if self.in_git => return self.act(repo_act(c)),
-            (_, 's') => {
+            '/' => return self.act(Act::Find),
+            // q closes the file; kelp stays open unless it was started on this file
+            'q' => return self.act(if self.solo { Act::Quit } else { Act::CloseEditor }),
+            // capitals act on the whole repository, as on the other tabs
+            'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' if self.in_git => return self.act(repo_act(c)),
+            's' => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
                 let staged = !git::git(&["diff", "--cached", "--name-only", "--", &rel])?.trim().is_empty();
@@ -1191,10 +1256,10 @@ impl App {
                 if staged { git::run(&["restore", "--staged", "--", &rel])? } else { git::run(&["add", "--", &rel])? }
                 self.toast(format!("{} {rel}", if staged { "Unstaged" } else { "Staged" }), false);
             }
-            (_, '1') => return self.act(Act::Mode(View::Files)),
-            (_, '2') => return self.act(Act::Mode(View::Changes)),
-            (_, '?') => return self.act(Act::Palette),
-            _ => self.toast("Press i to type", false),
+            '1' => return self.act(Act::Mode(View::Files)),
+            '2' => return self.act(Act::Mode(View::Changes)),
+            '?' => return self.act(Act::Palette),
+            _ => self.toast("Press enter to type", false),
         }
         Ok(())
     }
@@ -1202,6 +1267,10 @@ impl App {
     fn paste(&mut self, text: String) {
         if let Some(inp) = self.input.as_mut() {
             let line = text.lines().next().unwrap_or("");
+            if std::mem::take(&mut inp.fresh) {
+                inp.text.clear();
+                inp.pos = 0;
+            }
             let b = inp.text.char_indices().nth(inp.pos).map_or(inp.text.len(), |(i, _)| i);
             inp.text.insert_str(b, line);
             inp.pos += line.chars().count();
@@ -1297,8 +1366,9 @@ fn run_outside(term: &mut DefaultTerminal, cmd: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
-    while !app.quit {
+fn run(term: &mut DefaultTerminal, app: &mut App, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+    // a closed terminal (SIGHUP) or a kill (SIGTERM) ends the loop like q does
+    while !app.quit && !stop.load(std::sync::atomic::Ordering::Relaxed) {
         // in editor-only mode, closing the file quits
         if app.solo && app.editor.is_none() {
             break;
@@ -1311,9 +1381,9 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             }
         }
         term.draw(|f| app.draw(f))?;
-        // a bar cursor while typing, a block otherwise, as in vim. Both are
+        // a bar cursor while typing, a block otherwise. Both are
         // steady: each frame moves the cursor, which restarts a blink timer
-        let bar = app.input.is_some() || (app.view == View::Edit && app.editor.as_ref().is_some_and(|e| e.insert));
+        let bar = app.input.is_some() || (app.view == View::Edit && app.editor.as_ref().is_some_and(|e| e.typing));
         if bar != app.cursor_bar {
             app.cursor_bar = bar;
             let shape = if bar { crossterm::cursor::SetCursorStyle::SteadyBar } else { crossterm::cursor::SetCursorStyle::SteadyBlock };
@@ -1323,6 +1393,9 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         let busy = app.job.is_some() || app.browse.is_loading() || app.picker.as_ref().is_some_and(|p| p.is_preview());
         let wait = if busy { 50 } else { 500 };
         let res = if event::poll(Duration::from_millis(wait))? {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             // handle every queued event before drawing again, so a burst of
             // wheel events from a trackpad scrolls at once instead of lagging
             let mut res = Ok(());
@@ -1349,6 +1422,10 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             // load a preview only once the selection rests
             match app.picker.as_mut().and_then(|p| p.take_preview()) {
                 Some(Act::ShowCommit(c)) => app.show(git::commit_args(&c)),
+                Some(Act::ShowCommitFile(c, path)) => {
+                    let args = app.commit_file_args(&c, &path);
+                    app.show(args)
+                }
                 Some(Act::ShowStash(s)) => app.show(vec![format!("{s}^"), s]),
                 Some(Act::ShowCheckpoint(c)) => app.checkpoint_args(&c).and_then(|a| app.show(a)),
                 _ => Ok(()),
@@ -1362,6 +1439,86 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         app.ide_sync();
     }
     Ok(())
+}
+
+/// Asks the terminal how to draw images. Inside tmux without allow-passthrough
+/// the question is dropped, and waiting for the answer took 2 seconds.
+fn image_picker() -> ratatui_image::picker::Picker {
+    use ratatui_image::picker::{cap_parser::QueryStdioOptions, Picker};
+    let mut options = QueryStdioOptions::default();
+    if std::env::var_os("TMUX").is_some() {
+        let pass = std::process::Command::new("tmux").args(["show-options", "-Apv", "allow-passthrough"]).output();
+        let pass = pass.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if pass != "on" && pass != "all" {
+            options.timeout_ms = 1;
+        }
+    }
+    Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
+}
+
+/// How many single-character edits turn `a` into `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut prev = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let cur = row[j];
+            row[j] = (prev + usize::from(a[i - 1] != b[j - 1])).min(row[j] + 1).min(row[j - 1] + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// Removes the selection file when this window wrote what is in it:
+/// another kelp window on the repository may have written a newer one.
+fn remove_own(shared: &std::sync::Mutex<Option<(PathBuf, String)>>) {
+    if let Some((file, raw)) = shared.lock().unwrap().take()
+        && std::fs::read_to_string(&file).is_ok_and(|t| t == raw) {
+            let _ = std::fs::remove_file(&file);
+        }
+}
+
+/// Ends kelp when its terminal is closed or it is told to stop and the
+/// main loop cannot: with the terminal gone, waiting for a key never returns.
+fn watch_terminal(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lock: Option<PathBuf>,
+    shared: std::sync::Arc<std::sync::Mutex<Option<(PathBuf, String)>>>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let gone = !std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if !stop.load(Relaxed) && !gone {
+            continue;
+        }
+        if !gone {
+            // told to stop with the terminal still there: a resize signal ends the
+            // main loop's wait for a key, and it then leaves and restores the screen
+            let _ = signal_hook::low_level::raise(signal_hook::consts::SIGWINCH);
+            for _ in 0..50 {
+                if finished.load(Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // no wait when the terminal is gone: a kelp started next takes this one's port
+        // what a normal exit removes: the lock Claude Code reads, and the selection
+        if let Some(l) = &lock {
+            let _ = std::fs::remove_file(l);
+        }
+        remove_own(&shared);
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste);
+            ratatui::restore();
+        }
+        std::process::exit(0);
+    });
 }
 
 const HELP: &str = "\
@@ -1380,6 +1537,7 @@ Usage:
   kelp note rm <id>
   kelp setup [agent...]  install the hooks below into Claude Code, Codex and opencode
                         (t3code uses the Claude Code and Codex ones)
+  kelp setup --remove [agent...]  take them out again
   kelp hook prompt|stop  agent hooks: a checkpoint per prompt, and new notes
   kelp --help | --version
 
@@ -1393,7 +1551,9 @@ Keys (press ? in kelp for all of them):
     C commit  A stage all  P push  U pull  F fetch  B branches  L log  S stash
     K checkpoints (saved at each agent prompt)  W worktrees
   esc backs out one level; 1 2 3 switch tabs; q quits
-  in the editor, i starts typing and esc stops; :w saves, :q closes
+  the editor opens ready to type: ctrl+s saves, ctrl+z undoes, ctrl+f finds.
+    esc stops typing, so the keys above work; then enter types again and
+    q closes the file
 
 Agents: after kelp setup, lines you select (v, or in the editor) go with your next prompt,
 once per selection. In Claude Code, /ide and picking kelp also works.
@@ -1432,6 +1592,11 @@ fn main() -> Result<()> {
     } else if let [a] = args.as_slice() {
         // one word that is neither a path nor a git revision is a new file
         let rev = git::git(&["rev-parse", "-q", "--revs-only", a]).is_ok_and(|o| !o.trim().is_empty());
+        // unless it is a command with a typo: `kelp stup` should not open an empty file
+        let near = ["note", "hook", "setup", "diff", "help"].into_iter().find(|c| edits(a, c) <= if a.len() > 4 { 2 } else { 1 });
+        if let (false, Some(cmd)) = (rev, near.filter(|_| !a.contains(['.', '/']))) {
+            anyhow::bail!("Unknown command {a}. Did you mean: kelp {cmd}? For a new file with this name: kelp ./{a}");
+        }
         if !rev {
             new_file = Some(start.join(a));
             args.clear();
@@ -1445,13 +1610,16 @@ fn main() -> Result<()> {
     if let Some(r) = &root {
         std::env::set_current_dir(r)?;
     }
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        anyhow::bail!("kelp draws its window on a terminal, and this is not one. For scripts there are kelp note and kelp hook: see kelp --help");
+    }
     let store = notes::Store::open_or_empty(std::path::Path::new("."));
     let hl = syntax::Highlighter::new();
     let tints = style::Tints::detect_cached();
 
     let mut term = ratatui::init();
-    // ask the terminal how to draw images: Ghostty's protocol, or blocks
-    let images = ratatui_image::picker::Picker::from_query_stdio().ok().or_else(|| Some(ratatui_image::picker::Picker::halfblocks()));
+    let images = Some(image_picker());
     crossterm::execute!(std::io::stdout(), EnableMouseCapture, crossterm::event::EnableBracketedPaste, crossterm::cursor::SetCursorStyle::SteadyBar)?;
 
     let mut b = browse::Browse::new(start_dir.clone(), images, tints.dark);
@@ -1464,6 +1632,8 @@ fn main() -> Result<()> {
         editor: None,
         solo: false,
         find_text: String::new(),
+        search_text: String::new(),
+        search_row: 0,
         undo: vec![],
         git_undos: vec![],
         undo_order: vec![],
@@ -1480,6 +1650,8 @@ fn main() -> Result<()> {
         store,
         state: git::RepoState::default(),
         recent: vec![],
+        stashes: vec![],
+        git_hover: None,
         git_rows: vec![],
         git_sel: 0,
         git_scroll: 0,
@@ -1505,13 +1677,17 @@ fn main() -> Result<()> {
         message: None,
         message_at: Instant::now(),
         fingerprint: String::new(),
+        other_diff: false,
         checked: Instant::now(),
+        check_every: Duration::from_secs(1),
         ticked: Instant::now(),
         diff_drag: false,
         cursor_bar: true,
         quit: false,
+        draft: None,
+        git_key: None,
         shared: None,
-        shared_raw: String::new(),
+        shared_file: Default::default(),
     };
     settings::load(&mut app);
     let loaded = app.reload();
@@ -1523,20 +1699,36 @@ fn main() -> Result<()> {
         if let Err(e) = app.run_act(Act::EditFile(p, 1), false) {
             app.toast(format!("{e:#}"), true);
         }
-        if let Some(e) = app.editor.as_mut() {
-            e.insert = true;
-        }
     } else if start.is_file()
         && let Err(e) = app.run_act(Act::EditFile(start.clone(), 1), false) {
             app.toast(format!("{e:#}"), true);
         }
-    let res = loaded.and_then(|_| run(&mut term, &mut app));
+    // these signals set a flag instead of ending the process, so the lock
+    // file is removed and the terminal is put back on the way out
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+        let _ = signal_hook::flag::register(sig, stop.clone());
+    }
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    watch_terminal(stop.clone(), finished.clone(), app.ide.as_ref().map(|i| i.lock_path()), app.shared_file.clone());
+    let res = loaded.and_then(|_| run(&mut term, &mut app, &stop));
+    finished.store(true, std::sync::atomic::Ordering::Relaxed);
     settings::save(&app);
     // a closed window has nothing selected
     app.share_selection(None);
-    crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste, crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
-    ratatui::restore();
-    res
+    // the lock file goes first. With the terminal gone, restoring it prints an
+    // error to that terminal, which ends the process before anything after it.
+    drop(app.ide.take());
+    let gone = !std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if gone {
+        // dropping it would try to show the cursor and print that this failed
+        std::mem::forget(term);
+    } else {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste, crossterm::cursor::SetCursorStyle::DefaultUserShape);
+        ratatui::restore();
+    }
+    // with the terminal gone, drawing fails; that is not worth reporting
+    if stop.load(std::sync::atomic::Ordering::Relaxed) || gone { Ok(()) } else { res }
 }
 
 /// Tests that start processes hold this, so a forked child cannot keep a

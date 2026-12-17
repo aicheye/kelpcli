@@ -44,6 +44,10 @@ impl Highlighter {
     }
 
     fn line(&self, h: &mut HighlightLines, l: &str) -> Vec<Span<'static>> {
+        // a line this long is minified code or data: colouring 370 KB of it took 330 ms
+        if l.len() > LONG_LINE {
+            return vec![Span::raw(l.replace('\t', "    "))];
+        }
         let text = format!("{}\n", l.replace('\t', "    "));
         match h.highlight_line(&text, &self.syntaxes) {
             Ok(ranges) => ranges
@@ -69,6 +73,9 @@ impl Highlighter {
         lines.iter().map(|l| self.line(&mut h, l)).collect()
     }
 }
+
+/// Lines over this many bytes are shown without syntax colours.
+const LONG_LINE: usize = 5000;
 
 /// Colours of a file being edited. It keeps the parser state every 64
 /// lines, so an edit colours again from the nearest saved state, not the top.

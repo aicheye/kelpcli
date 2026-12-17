@@ -3,7 +3,7 @@ use crate::actions::Act;
 use crate::browse::{self, Preview};
 use crate::picker::{item, Item, Picker};
 use crate::{App, Drag, InputKind, View};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -48,6 +48,7 @@ fn menu(app: &App) -> Vec<Item> {
     if app.in_git {
         v.push(item("Stage or unstage", "s", Act::StageFile));
         v.push(item("Show changes", "", Act::ShowChanges));
+        v.push(item("History", "", Act::FileLog));
     }
     v.push(item("All keys", "?", Act::Palette));
     v
@@ -230,7 +231,7 @@ impl App {
                 trash::delete_all(&paths)?;
                 self.browse.marked.clear();
                 self.push_undo(Undo::Trashed(paths.clone()));
-                self.toast(format!("Moved {} to the trash; undo: ctrl+z", plural(paths.len())), false);
+                self.toast(format!("Moved {} to the trash; u undoes it", plural(paths.len())), false);
                 self.browse.load();
             }
             Act::Copy | Act::Cut => {
@@ -241,7 +242,7 @@ impl App {
                 self.browse.marked.clear();
             }
             Act::Paste => {
-                let Some(clip) = self.browse.clip.clone() else { bail!("Nothing to paste: copy with ctrl+c first") };
+                let Some(clip) = self.browse.clip.clone() else { bail!("Nothing to paste: copy with y or cut with x first") };
                 let names = browse::paste(&clip, &self.browse.cwd)?;
                 let to: Vec<PathBuf> = names.iter().map(|n| self.browse.cwd.join(n)).collect();
                 if clip.1 {
@@ -265,8 +266,7 @@ impl App {
             }
             Act::ClearSelection => {
                 if !self.browse.filter.is_empty() {
-                    self.browse.filter.clear();
-                    self.browse.apply_filter();
+                    self.browse.clear_filter();
                 } else {
                     self.browse.marked.clear();
                 }
@@ -322,9 +322,25 @@ impl App {
                 if self.undo_order.last() == Some(&true) {
                     return self.git_undo();
                 }
+                // a new file that has text in it by now is not thrown away without asking
+                if let (false, Some(Undo::Made(_, p))) = (confirmed, self.undo.last()) {
+                    let typed = self.editor.as_ref().is_some_and(|e| e.path == *p && e.dirty());
+                    let folder = p.is_dir();
+                    let filled = if folder { std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()) } else { std::fs::metadata(p).is_ok_and(|m| m.len() > 0) };
+                    if typed || filled {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        self.ask(format!("Move {name} to the trash? It has {} in it now", if folder { "files" } else { "text" }), Act::Undo);
+                        return Ok(());
+                    }
+                }
                 self.undo_order.pop();
                 let Some(u) = self.undo.pop() else { bail!("Nothing to undo") };
+                let made = matches!(u, Undo::Made(..));
                 let what = u.revert()?;
+                // the file open in the editor went to the trash with it
+                if made && self.editor.as_ref().is_some_and(|e| !e.path.exists()) {
+                    self.editor = None;
+                }
                 self.toast(what, false);
                 self.browse.load();
             }
@@ -345,12 +361,16 @@ impl App {
     }
 
     pub fn open_system(&mut self, path: &std::path::Path) -> Result<()> {
-        std::process::Command::new("xdg-open")
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let mut child = std::process::Command::new(opener)
             .arg(path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .spawn()
+            .with_context(|| format!("running {opener}"))?;
+        // without a wait, the finished opener stays in the process list until kelp quits
+        std::thread::spawn(move || child.wait());
         self.toast(format!("Opened {} in its default app", path.file_name().unwrap_or_default().to_string_lossy()), false);
         Ok(())
     }
@@ -365,19 +385,16 @@ impl App {
         match kind {
             InputKind::Filter => {}
             InputKind::Create => {
-                let p = browse::create(&self.create_dir(), text)?;
-                self.push_undo(Undo::Created(vec![p.clone()]));
+                let (p, top) = browse::create(&self.create_dir(), text)?;
+                self.push_undo(Undo::Made(top, p.clone()));
                 self.browse.load();
                 let first = p.strip_prefix(&self.browse.cwd).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
                 if let Some(name) = first {
                     self.browse.select_name(&name);
                 }
-                // a new file opens in the editor, ready to type
+                // a new file opens in the editor
                 if p.is_file() {
                     self.run_act(Act::EditFile(p, 1), false)?;
-                    if let Some(e) = self.editor.as_mut().filter(|e| e.ta.lines() == [""]) {
-                        e.insert = true;
-                    }
                 }
             }
             InputKind::Rename => {
@@ -387,6 +404,10 @@ impl App {
                     self.push_undo(Undo::Moved(vec![(e.path.clone(), e.path.with_file_name(text))]));
                     self.browse.load();
                     self.browse.select_name(text);
+                    // a name that starts with a dot leaves the list unless hidden files show
+                    if self.browse.selected().is_none_or(|s| s.name != text) && text.starts_with('.') {
+                        self.toast(format!("Renamed to {text}, a hidden file: . shows those"), false);
+                    }
                 }
             }
             InputKind::GoTo => {
@@ -411,8 +432,10 @@ impl App {
 /// A file change that ctrl+z can take back.
 pub enum Undo {
     Trashed(Vec<PathBuf>),
-    /// new paths from a paste or a new file; undo moves them to the trash
+    /// new paths from a paste; undo moves them to the trash
     Created(Vec<PathBuf>),
+    /// a new file or folder: the topmost path made for it, and the path itself
+    Made(PathBuf, PathBuf),
     /// (from, to) of a rename or cut and paste
     Moved(Vec<(PathBuf, PathBuf)>),
 }
@@ -437,6 +460,18 @@ impl Undo {
             Undo::Created(paths) => {
                 trash::delete_all(&paths)?;
                 format!("Undid: moved {} to the trash", plural(paths.len()))
+            }
+            Undo::Made(top, path) => {
+                // the folders made for it go too, up to the first that holds something else by now
+                let mut target = path.clone();
+                while target != top
+                    && let Some(parent) = target.parent()
+                    && std::fs::read_dir(parent).is_ok_and(|d| d.count() == 1)
+                {
+                    target = parent.to_path_buf();
+                }
+                trash::delete_all([&target])?;
+                format!("Undid creating {}: it is in the trash", path.file_name().unwrap_or_default().to_string_lossy())
             }
             Undo::Moved(pairs) => {
                 for (from, to) in &pairs {
