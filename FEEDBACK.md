@@ -321,5 +321,73 @@ Asked for on 2026-12-17 in place of more fixes. All in the list under `?`.
   and removed lines.
 - **Filter match in Files** is bold yellow, as in the palette.
 - **The editor opens ready to type.** esc stops typing so the keys of the
-  other tabs work, enter types again, q closes the file. The vim commands are
+  other tabs work, enter types again, x closes the file. The vim commands are
   gone, so items 24, 35, 77 and 84 describe keys that no longer exist.
+- **History of a file is in the git pane.** `H` on any tab lists the commits
+  that changed the file where the newest commits were. The diff follows the
+  selection, enter moves the keys into the diff, tab returns, esc goes back
+  to the tab it was opened from. The commit that renamed the file shows as a
+  rename. It was a list over the diff that closed after one pick.
+- **Column borders.** The border in Files moves in the two-column layout of
+  windows under 80 columns too. A border is bold under the mouse and while
+  dragged. The git pane cannot be dragged under its 16 columns.
+- **More in a file's history.** Each commit shows the lines it added and
+  removed, and uncommitted changes are the first row. `H` on a folder lists the commits that
+  changed anything in it. `→` on a commit offers the changes since it and
+  restoring the file as it was in it, which `u` undoes. esc backs out one
+  view at a time.
+- **`q` quits on every tab.** It closed the file in the editor and quit
+  elsewhere. `x` closes the file.
+- **Scrollbar and change marks.** The editor has a scrollbar with a mark in
+  each row that stands for added, changed or removed lines; a click or drag
+  goes there. The Files preview holds the whole file (it stopped at 400
+  lines), with the same bars beside changed lines and the same scrollbar.
+- **Blame in the editor.** `b` after esc shows who last changed each line
+  and when, and `b` hides it. While it is shown, `H` opens the file's
+  history on the commit of the cursor's line. The blame is of the text in
+  the editor, saved or not, and an edit hides it. `ctrl+b` and `o` were a
+  second and third key for this and are gone.
+- **Commit message under the list.** It showed whenever the keys rested on a
+  commit row and could not be closed. It now shows only while the diff shows
+  a commit, and leaves with esc.
+- **Commits to pull and to push.** The newest commits are under "To pull"
+  (`↓`, cyan), "Not pushed" (`↑`, yellow) and "Commits". The yellow dot for
+  a commit that is not pushed had no explanation on screen.
+- **Counts in the status bar.** "+0 staged ~10 changed" read as line counts.
+  It says "✓ 1 file staged  2 files changed".
+- **Staged is not green.** Green meant both staged and added. Staged is the
+  text colour with a ✓.
+- **Hover.** Rows, tabs, the commit box, Push, Pull and scrollbars get a
+  lighter background under the mouse; the stage button, the fold arrow and
+  [+] swap their colours. A key press takes the highlight away.
+- **Line counts in the editor's status bar.** In a file it shows that
+  file's lines in the words and colours of the bars: "1 line added
+  2 changed  2 removed". It first showed git's "+1 −1" for one edited line,
+  which read as a deleted line with no red mark to match.
+- **Deleted lines.** A red foot under a line marks lines removed after it,
+  also under a changed line, which had hidden it.
+- **Scrollbars everywhere.** The diff (with marks for added and removed
+  lines), the git pane, the Files list, folder and text previews and the
+  pop-up lists have a scrollbar that takes clicks and drags.
+- **All commits, read on scroll.** The git pane listed the newest 30, and a
+  file's history read 300 at once. Both read 50, then 100 more each time the
+  list is scrolled to its end. Nothing more is read before that.
+- **Status bar in Files followed the wrong repository.** The branch and the
+  count of changed files stayed those of the last repository until Changes
+  was opened. They follow the folder shown.
+- **Rewind.** Restoring to before a prompt was two menus deep under `K`.
+  "Rewind" in the list under `?` restores to before the last prompt.
+- **Taking a restore back.** After a restore there was no visible way to get
+  the files back. `ctrl+z` undoes it, and the checkpoint saved before it is named
+  "Your files before the last restore".
+- **Scrollbars only where something scrolls.** Change marks were drawn in
+  the scrollbar column of content that fits its window, which looked like a
+  scrollbar that did nothing. The diff's scrollbar has no marks: nearly
+  every row of a diff is a change, so the column was solid green.
+- **Removed lines in the scrollbar.** A row with changed and removed lines
+  shows both: red in its left half.
+- **ctrl+z undoes on every tab.** In Changes only `u` did. Messages and the
+  key list name ctrl+z; `u` still works.
+- **Older commits were not announced.** The list stopped at 50 with nothing
+  to say that scrolling reads more. It ends in "… scroll for older commits"
+  while older ones are left.

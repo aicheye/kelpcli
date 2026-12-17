@@ -41,6 +41,22 @@ pub enum View {
     Edit,
 }
 
+/// The commits that changed one file or folder, and where to go back to.
+pub struct FileLog {
+    /// older commits are not read yet: they are when the end of the list is scrolled to
+    pub more: bool,
+    /// the path in the repository
+    pub rel: String,
+    /// it is a folder
+    pub dir: bool,
+    /// newest first; a first one with no hash stands for what is not committed
+    pub commits: Vec<git::Commit>,
+    /// the tab the history was opened from
+    pub from: View,
+    /// its place in the list of views that back and forward walk
+    pub base: usize,
+}
+
 /// Which pane of the Changes tab takes the keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -56,6 +72,13 @@ pub enum Drag {
     DiffSplit,
     /// the Files tab border with this index: 0 left of the list, 1 right of it
     Files(usize),
+    /// the scrollbar of the Files preview
+    Preview,
+    /// the scrollbar of the Files list: it moves the selection
+    FilesList,
+    /// the scrollbars of the diff and of the git pane
+    DiffBar,
+    PaneBar,
 }
 
 pub struct App {
@@ -100,6 +123,13 @@ pub struct App {
     stashes: Vec<git::Stash>,
     /// the git pane row under the mouse: its stage button shows
     git_hover: Option<usize>,
+    /// the history of one file, listed in the git pane in place of the newest commits
+    file_log: Option<FileLog>,
+    /// the pane selection moved to another commit of that history: the diff
+    /// shows it once the keys rest
+    pane_preview: bool,
+    /// the message of the commit selected in the git pane, shown under the list
+    details: git::Details,
     git_rows: Vec<changes::GitRow>,
     git_sel: usize,
     git_scroll: usize,
@@ -109,8 +139,20 @@ pub struct App {
     /// where the diff's old/new columns meet, in thousandths of its width
     diff_split: u16,
     drag: Drag,
+    /// the bar under the mouse in Changes: it is drawn bold
+    bar_hot: Drag,
+    /// where the mouse is, until a key is pressed: what a click there would
+    /// act on is drawn lighter
+    mouse: Option<(u16, u16)>,
     // areas from the last draw, for the mouse
     files_area: Rect,
+    /// the columns of the two scrollbars in Changes
+    diff_bar: Rect,
+    pane_bar: Rect,
+    /// how many of the newest commits the git pane has read; more are read when its end is scrolled to
+    commit_limit: usize,
+    /// the Files folder whose repository the status bar and the branch belong to
+    followed: Option<std::path::PathBuf>,
     git_list: Rect,
     commit_box: Rect,
     push_button: Rect,
@@ -202,8 +244,13 @@ impl App {
         let folded = std::mem::take(&mut self.diff.folded);
         self.state = git::state();
         self.fingerprint = git::fingerprint();
-        self.recent = git::recent(self.state.remote);
+        self.recent = git::recent(self.state.remote, self.state.behind > 0, self.commit_limit);
         self.stashes = git::stashes();
+        // a file's history starts with what is not committed, which a save or a restore changes
+        if let Some(log) = self.file_log.as_mut() {
+            let had = log.commits.first().is_some_and(|c| c.hash.is_empty());
+            log.commits.splice(0..usize::from(had), git::uncommitted(&log.rel));
+        }
         let mut d = Diff::new(git::load(&self.args)?, style::Tints::detect_cached());
         if d.mode != mode {
             d.toggle_mode();
@@ -263,6 +310,11 @@ impl App {
 
     /// Shows a diff without recording it, e.g. while a list previews.
     fn show(&mut self, args: Vec<String>) -> Result<()> {
+        // a file's history ends when the diff shows anything but that file
+        let in_log = |l: &FileLog| args.iter().any(|a| a == "--") && l.commits.iter().any(|c| Some(&c.path) == args.last());
+        if !self.file_log.as_ref().is_some_and(in_log) {
+            self.file_log = None;
+        }
         if args != self.args {
             self.args = args;
             self.other_diff = true;
@@ -274,6 +326,29 @@ impl App {
             self.diff.visual = false;
         }
         self.reload()
+    }
+
+    /// In Files, the branch and the counts in the status bar belong to the
+    /// folder shown: when it leaves this repository, the one it is in takes
+    /// over, or none. Asks git once for each folder.
+    fn follow_files(&mut self) {
+        if self.followed.as_ref() == Some(&self.browse.cwd) {
+            return;
+        }
+        self.followed = Some(self.browse.cwd.clone());
+        let root = std::process::Command::new("git")
+            .args(["-C", &self.browse.cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let same = match &root {
+            Some(r) => self.in_git && *r == self.state.root,
+            None => !self.in_git,
+        };
+        if !same && let Err(e) = self.sync_repo(true) {
+            self.toast(e.to_string(), true);
+        }
     }
 
     /// Points the Changes tab at the repository of the folder open in Files,
@@ -306,6 +381,7 @@ impl App {
                 ide.write_lock(&root);
             }
             self.in_git = true;
+            self.commit_limit = 50;
             self.store = notes::Store::open_or_empty(std::path::Path::new("."));
             self.args.clear();
             self.history = vec![vec![]];
@@ -912,6 +988,9 @@ impl App {
             self.tabs.push((tr, v));
             x += w;
         }
+        if let Some(&(tr, _)) = self.tabs.iter().find(|(tr, _)| self.over(*tr)) {
+            style::hover(buf, tr);
+        }
         let rest = Rect { x: x + 2, width: r.width.saturating_sub(x + 2 - r.x), ..r };
         let st = &self.state;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -949,7 +1028,9 @@ impl App {
             View::Changes if git::HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed) => format!("{}, whitespace hidden", self.view_name()),
             View::Changes => self.view_name(),
         };
-        // a connected Claude Code session sees what is selected here
+        // a long name on the right is cut, so the branch on the left stays whole
+        let most = (rest.width as usize * 6 / 10).max(20);
+        let right = if right.chars().count() > most { format!("{}…", right.chars().take(most - 1).collect::<String>()) } else { right };
         // the left part gets what the right part leaves, and loses its start
         let rw = right.chars().count() as u16 + 3;
         let room = rest.width.saturating_sub(rw) as usize;
@@ -973,7 +1054,8 @@ impl App {
             View::Changes if !self.in_git => ("CHANGES", vec![("1", "files")]),
             View::Changes => self.changes_hints(),
             View::Edit if e.is_some_and(|e| e.typing) => ("EDIT", vec![("ctrl+s", "save"), ("esc", "stop typing"), ("ctrl+f", "find")]),
-            View::Edit => ("READ", vec![("enter", "type"), ("q", if self.solo { "quit" } else { "close file" }), ("/", "find"), ("esc", "back")]),
+            View::Edit if e.is_some_and(|e| e.blame.is_some()) => ("BLAME", vec![("b", "hide blame"), ("H", "this line's commit"), ("enter", "type"), ("esc", "back")]),
+            View::Edit => ("READ", vec![("enter", "type"), ("x", "close file"), ("b", "blame"), ("/", "find"), ("esc", "back")]),
         };
         // while typing, ? is a letter
         keys.push((if self.view == View::Edit && e.is_some_and(|e| e.typing) { "ctrl+p" } else { "?" }, "all keys"));
@@ -981,17 +1063,33 @@ impl App {
         let mut spans = vec![Span::styled(format!(" {mode} "), style::selected().add_modifier(ratatui::style::Modifier::BOLD)), Span::raw(" ")];
         // the right side: what git would commit, and whether Claude is connected
         let mut right = vec![];
-        if self.in_git {
+        // in a file: the lines it adds and removes, which the bars beside the text mark
+        let lines = e.filter(|_| self.view == View::Edit).and_then(|e| e.delta);
+        if let Some(counts) = lines {
+            // the words and colours of the bars: an edited line is changed, not added and removed
+            let parts: Vec<(usize, &str, ratatui::style::Color)> =
+                counts.into_iter().zip([("added", style::ADD), ("changed", style::MOD), ("removed", style::DEL)]).filter(|(n, _)| *n > 0).map(|(n, (w, c))| (n, w, c)).collect();
+            if parts.is_empty() {
+                right.push(Span::styled("no changes in this file", style::chrome()));
+            }
+            for (i, (n, word, c)) in parts.into_iter().enumerate() {
+                let count = if i == 0 { plural(n, "line") } else { format!("  {n}") };
+                right.push(Span::styled(format!("{count} {word}"), Style::new().fg(c)));
+            }
+        } else if self.in_git {
             let st = &self.state;
+            // counts of files, in the words and colours of the git pane's headings
+            if st.conflicts + st.staged + st.changed == 0 {
+                right.push(Span::styled("no changes", style::chrome()));
+            }
             if st.conflicts > 0 {
-                right.push(Span::styled(plural(st.conflicts, "conflict"), Style::new().fg(style::DEL)));
-                right.push(Span::styled(format!("  +{} staged", st.staged), Style::new().fg(style::ADD)));
-                right.push(Span::styled(format!("  ~{} changed", st.changed), Style::new().fg(style::MOD)));
-            } else if st.staged + st.changed == 0 {
-                right.push(Span::styled("clean", style::chrome()));
-            } else {
-                right.push(Span::styled(format!("+{} staged", st.staged), Style::new().fg(style::ADD)));
-                right.push(Span::styled(format!("  ~{} changed", st.changed), Style::new().fg(style::MOD)));
+                right.push(Span::styled(format!("{}  ", plural(st.conflicts, "conflict")), Style::new().fg(style::DEL)));
+            }
+            if st.staged > 0 {
+                right.push(Span::styled(format!("✓ {} staged  ", plural(st.staged, "file")), bold));
+            }
+            if st.changed > 0 {
+                right.push(Span::styled(format!("{} changed", plural(st.changed, "file")), Style::new().fg(style::MOD)));
             }
         }
         if !self.stashes.is_empty() {
@@ -1055,6 +1153,7 @@ impl App {
         self.draw_top(top, buf);
         match self.view {
             View::Files => {
+                self.follow_files();
                 self.browse.update_preview(&self.hl);
                 self.browse.render(body, buf);
             }
@@ -1068,7 +1167,10 @@ impl App {
             View::Changes => self.draw_changes(body, buf),
             View::Edit => {
                 let focused = self.input.is_none() && self.picker.is_none();
+                // the scrollbar takes clicks and drags
+                let hot = self.over(Rect { x: body.x + body.width.saturating_sub(1), width: 1, ..body });
                 if let Some(e) = self.editor.as_mut() {
+                    e.hot = hot;
                     cursor = e.render(body, buf, &self.hl, focused);
                 }
             }
@@ -1115,7 +1217,14 @@ impl App {
         Ok(())
     }
 
+    /// Whether the mouse is on `r`.
+    fn over(&self, r: Rect) -> bool {
+        self.mouse.is_some_and(|(x, y)| r.contains((x, y).into()))
+    }
+
     fn key(&mut self, k: KeyEvent) -> Result<()> {
+        // the keys take over: nothing stays lit under a mouse that is not in use
+        (self.mouse, self.browse.mouse, self.git_hover) = (None, None, None);
         if self.input.is_some() {
             return self.input_key(k);
         }
@@ -1138,7 +1247,7 @@ impl App {
             KeyCode::F(5) => Act::Reload,
             KeyCode::Char('?') => Act::Palette,
             KeyCode::Char('q') => Act::Quit,
-            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W')) if self.in_git => repo_act(c),
+            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H')) if self.in_git => repo_act(c),
             KeyCode::Char('1') => Act::Mode(View::Files),
             KeyCode::Char('2') => Act::Mode(View::Changes),
             KeyCode::Char('3') => Act::Mode(View::Edit),
@@ -1199,7 +1308,7 @@ impl App {
     }
 
     /// Keys in the editor after esc: the keys of the other tabs, enter to
-    /// type again, q to close the file.
+    /// type again, x to close the file.
     fn command_key(&mut self, k: KeyEvent) -> Result<()> {
         use ratatui_textarea::CursorMove as M;
         let e = self.editor.as_mut().unwrap();
@@ -1244,10 +1353,13 @@ impl App {
                 e.find(&t, c == 'N');
             }
             '/' => return self.act(Act::Find),
-            // q closes the file; kelp stays open unless it was started on this file
-            'q' => return self.act(if self.solo { Act::Quit } else { Act::CloseEditor }),
+            // q quits kelp, as on the other tabs; x closes the file, like the ✕ on its tab
+            'q' => return self.act(Act::Quit),
+            'x' => return self.act(Act::CloseEditor),
+            // who last changed each line; H then opens the history on the cursor line's commit
+            'b' => return self.act(Act::Blame),
             // capitals act on the whole repository, as on the other tabs
-            'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' if self.in_git => return self.act(repo_act(c)),
+            'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H' if self.in_git => return self.act(repo_act(c)),
             's' => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1288,6 +1400,8 @@ impl App {
     }
 
     fn mouse(&mut self, m: MouseEvent) -> Result<()> {
+        self.mouse = Some((m.column, m.row));
+        self.browse.mouse = self.mouse;
         if self.input.is_some() {
             // a click elsewhere cancels the box
             if matches!(m.kind, MouseEventKind::Down(_)) {
@@ -1343,6 +1457,7 @@ fn repo_act(c: char) -> Act {
         'L' => Act::Log,
         'K' => Act::Checkpoints,
         'W' => Act::Worktrees,
+        'H' => Act::FileLog,
         _ => Act::Stash,
     }
 }
@@ -1390,7 +1505,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App, stop: &std::sync::atomic::Atom
             crossterm::execute!(std::io::stdout(), shape)?;
         }
         // a job, a previewing list or a loading image wants a quick wake-up
-        let busy = app.job.is_some() || app.browse.is_loading() || app.picker.as_ref().is_some_and(|p| p.is_preview());
+        let busy = app.job.is_some() || app.browse.is_loading() || app.pane_preview || app.picker.as_ref().is_some_and(|p| p.is_preview());
         let wait = if busy { 50 } else { 500 };
         let res = if event::poll(Duration::from_millis(wait))? {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1421,11 +1536,8 @@ fn run(term: &mut DefaultTerminal, app: &mut App, stop: &std::sync::atomic::Atom
             app.browse.poll_image();
             // load a preview only once the selection rests
             match app.picker.as_mut().and_then(|p| p.take_preview()) {
+                _ if std::mem::take(&mut app.pane_preview) => app.preview_file_log(),
                 Some(Act::ShowCommit(c)) => app.show(git::commit_args(&c)),
-                Some(Act::ShowCommitFile(c, path)) => {
-                    let args = app.commit_file_args(&c, &path);
-                    app.show(args)
-                }
                 Some(Act::ShowStash(s)) => app.show(vec![format!("{s}^"), s]),
                 Some(Act::ShowCheckpoint(c)) => app.checkpoint_args(&c).and_then(|a| app.show(a)),
                 _ => Ok(()),
@@ -1543,17 +1655,26 @@ Usage:
 
 Keys (press ? in kelp for all of them):
   lowercase letters act on what is under the cursor:
-    / find  v select  y copy  x cut  p paste  d delete  u undo  e edit
+    / find  v select  y copy  x cut  p paste  d delete  e edit
     in Changes: s stages the hunk under the cursor, a the whole file;
       with lines selected (v), s and d act on only those lines
     in a commit or checkpoint: d reverts the hunk (or selected lines) in your files
   capitals act on the whole repository, on every tab:
     C commit  A stage all  P push  U pull  F fetch  B branches  L log  S stash
     K checkpoints (saved at each agent prompt)  W worktrees
+    H history of the file or folder under the cursor: its commits are listed in
+      the git pane, → on one compares with it or restores the file from it
   esc backs out one level; 1 2 3 switch tabs; q quits
+  ctrl+z undoes on every tab (u does too, except while typing in the editor)
   the editor opens ready to type: ctrl+s saves, ctrl+z undoes, ctrl+f finds.
     esc stops typing, so the keys above work; then enter types again and
-    q closes the file
+    x closes the file
+    after esc, b shows who last changed each line; H then opens the
+    history on the commit that last changed the cursor's line
+    the bars left of the text and in the scrollbar mark lines that differ
+    from git, and the status bar counts them
+  mouse: what a click acts on is lighter under the pointer; every list has a
+    scrollbar to click or drag; drag the line between two columns to resize
 
 Agents: after kelp setup, lines you select (v, or in the editor) go with your next prompt,
 once per selection. In Claude Code, /ide and picking kelp also works.
@@ -1652,6 +1773,9 @@ fn main() -> Result<()> {
         recent: vec![],
         stashes: vec![],
         git_hover: None,
+        file_log: None,
+        pane_preview: false,
+        details: Default::default(),
         git_rows: vec![],
         git_sel: 0,
         git_scroll: 0,
@@ -1659,7 +1783,13 @@ fn main() -> Result<()> {
         sidebar_w: 260,
         diff_split: 500,
         drag: Drag::None,
+        bar_hot: Drag::None,
+        mouse: None,
         files_area: Rect::default(),
+        diff_bar: Rect::default(),
+        pane_bar: Rect::default(),
+        commit_limit: 50,
+        followed: None,
         git_list: Rect::default(),
         commit_box: Rect::default(),
         push_button: Rect::default(),

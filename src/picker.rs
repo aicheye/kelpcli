@@ -217,6 +217,14 @@ impl Picker {
         let row = (m.row >= first).then(|| self.scroll + (m.row - first) as usize);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left | MouseButton::Right) if !inside => Picked::Close,
+            // the scrollbar on the right border moves the selection, which the list follows
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if m.column + 1 == a.x + a.width && m.row >= first && self.shown().len() + 1 > (a.y + a.height).saturating_sub(first) as usize =>
+            {
+                let (n, h) = (self.shown().len(), (a.y + a.height).saturating_sub(first + 1).max(1) as usize);
+                self.select(((m.row - first) as usize).min(h - 1) * n / h);
+                Picked::Nothing
+            }
             MouseEventKind::Down(MouseButton::Left) => row.map_or(Picked::Nothing, |r| self.pick(r, false)),
             // a right-click menu runs the item the button is let go on
             MouseEventKind::Up(MouseButton::Right) if self.at.is_some() => row.map_or(Picked::Nothing, |r| self.pick(r, false)),
@@ -279,6 +287,10 @@ impl Picker {
             self.scroll = self.sel;
         } else if self.sel >= self.scroll + rows {
             self.scroll = self.sel + 1 - rows;
+        }
+        // a list longer than the box has its scrollbar on the right border
+        if shown.len() > rows {
+            style::scrollbar(buf, (area.x + area.width - 1, list.y), rows, shown.len(), self.scroll, &[], false);
         }
         for (y, &i) in shown.iter().skip(self.scroll).take(rows).enumerate() {
             let r = Rect { y: list.y + y as u16, height: 1, ..list };

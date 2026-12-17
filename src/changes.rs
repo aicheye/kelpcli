@@ -23,6 +23,8 @@ pub enum GitRow {
     /// a place in the list of recent commits
     Commit(usize),
     Gap,
+    /// under the last commit read, while older ones are left: scrolling here reads them, and so does a click
+    More,
 }
 
 /// What a git pane row shows, apart from where it is in the list.
@@ -45,16 +47,46 @@ impl App {
                 Some(GitKey::File(file.section, file.path.clone(), nth))
             }
             GitRow::Stash(i) => Some(GitKey::Stash(self.stashes.get(*i)?.hash.clone())),
-            GitRow::Commit(i) => Some(GitKey::Commit(self.recent.get(*i)?.hash.clone())),
+            GitRow::Commit(i) => Some(GitKey::Commit(self.pane_commits().get(*i)?.hash.clone())),
             _ => None,
         }
+    }
+
+    /// The commits the git pane lists: the history of one file while that
+    /// is open, otherwise the newest commits.
+    fn pane_commits(&self) -> &[git::Commit] {
+        self.file_log.as_ref().map_or(&self.recent, |l| &l.commits)
+    }
+
+    /// Shows the commit selected in a file's history, without recording it for back.
+    pub fn preview_file_log(&mut self) -> Result<()> {
+        let (Some(_), Some(GitRow::Commit(i))) = (&self.file_log, self.git_rows.get(self.git_sel).cloned()) else { return Ok(()) };
+        let Some(c) = self.pane_commits().get(i).cloned() else { return Ok(()) };
+        let args = self.commit_file_args(&c);
+        if args != self.args {
+            self.show(args)?;
+        }
+        Ok(())
     }
 
     /// The rows under the commit box: files by section, stashes, then recent commits.
     pub fn build_git_rows(&mut self) {
         let files = &self.diff.files;
         let mut rows = Vec::new();
-        if self.args.is_empty() {
+        // a history comes first, so its rows stay in place from commit to commit.
+        // The files of the selected commit follow for a folder; a file's own row would say nothing new
+        if let Some(log) = &self.file_log {
+            rows.push(GitRow::Heading("History", log.commits.len()));
+            rows.extend((0..log.commits.len()).map(GitRow::Commit));
+            if log.more {
+                rows.push(GitRow::More);
+            }
+            if log.dir {
+                rows.push(GitRow::Gap);
+                rows.push(GitRow::Heading("Files", files.len()));
+                rows.extend((0..files.len()).map(GitRow::File));
+            }
+        } else if self.args.is_empty() {
             for (sec, title) in [(Section::Conflicts, "Conflicts"), (Section::Staged, "Staged"), (Section::Changes, "Changes")] {
                 let mine: Vec<usize> = (0..files.len()).filter(|&i| files[i].section == sec).collect();
                 if !mine.is_empty() {
@@ -68,13 +100,30 @@ impl App {
             rows.extend((0..files.len()).map(GitRow::File));
             rows.push(GitRow::Gap);
         }
-        if !self.stashes.is_empty() {
-            rows.push(GitRow::Heading("Stashes", self.stashes.len()));
-            rows.extend((0..self.stashes.len()).map(GitRow::Stash));
-            rows.push(GitRow::Gap);
+        if self.file_log.is_none() {
+            if !self.stashes.is_empty() {
+                rows.push(GitRow::Heading("Stashes", self.stashes.len()));
+                rows.extend((0..self.stashes.len()).map(GitRow::Stash));
+                rows.push(GitRow::Gap);
+            }
+            // what Pull would bring, what Push would send, then the rest
+            let kind = |c: &git::Commit| if c.incoming { 0 } else if c.unpushed { 1 } else { 2 };
+            for (k, title) in ["To pull", "Not pushed", "Commits"].into_iter().enumerate() {
+                let mine: Vec<usize> = (0..self.recent.len()).filter(|&i| kind(&self.recent[i]) == k).collect();
+                if !mine.is_empty() {
+                    rows.push(GitRow::Heading(title, mine.len()));
+                    rows.extend(mine.into_iter().map(GitRow::Commit));
+                    rows.push(GitRow::Gap);
+                }
+            }
+            if rows.last() == Some(&GitRow::Gap) {
+                rows.pop();
+            }
+            // as many commits as were asked for: there may be older ones
+            if self.recent.iter().filter(|c| !c.incoming).count() >= self.commit_limit {
+                rows.push(GitRow::More);
+            }
         }
-        rows.push(GitRow::Heading("Commits", self.recent.len()));
-        rows.extend((0..self.recent.len()).map(GitRow::Commit));
         // the selection follows its file or commit when rows above it come and go;
         // a file that left its section gives its place to the next one there
         if let Some((at, key)) = self.git_key.clone().filter(|(at, _)| *at == self.git_sel) {
@@ -137,6 +186,7 @@ impl App {
                     Section::Conflicts => vec![("e", "edit"), ("s", "mark resolved")],
                     _ => vec![("enter", "show"), ("s", "stage"), ("d", "discard"), ("C", "commit")],
                 },
+                Some(GitRow::Commit(_)) if self.file_log.is_some() => vec![("↑↓", "older, newer"), ("enter", "read"), ("→", "more"), ("esc", "back")],
                 Some(GitRow::Stash(_) | GitRow::Commit(_)) => vec![("enter", "open"), ("→", "more")],
                 _ => vec![],
             }
@@ -155,6 +205,10 @@ impl App {
                 At::Nothing => vec![],
             }
         };
+        // reading one commit of a file's history: tab goes back to the list
+        if self.file_log.is_some() && self.focus == Focus::Diff {
+            h.insert(0, ("tab", "history"));
+        }
         let mut mode = if self.focus == Focus::Git { "GIT" } else { "DIFF" };
         if self.diff.anchor.is_some() && self.focus == Focus::Diff {
             mode = "SELECT";
@@ -176,14 +230,23 @@ impl App {
         let side_w = (body.width as u32 * self.sidebar_w as u32 / 1000) as u16;
         let side_w = if self.sidebar { side_w.min(body.width.saturating_sub(40)) } else { 0 };
         let side_w = if side_w < 16 { 0 } else { side_w };
+        // a file's history is listed in the sidebar: it gets room for the subjects and line counts
+        let side_w = if self.file_log.is_some() { side_w.max(38.min(body.width * 2 / 5)) } else { side_w };
         let rule = u16::from(side_w > 0);
         self.files_area = Rect { width: side_w, ..body };
-        self.diff_area = Rect { x: body.x + side_w + rule, width: body.width.saturating_sub(side_w + rule), ..body };
+        let diff = Rect { x: body.x + side_w + rule, width: body.width.saturating_sub(side_w + rule), ..body };
+        // the last column is the diff's scrollbar
+        self.diff_bar = Rect { x: diff.x + diff.width.saturating_sub(1), width: diff.width.min(1), ..diff };
+        self.diff_area = Rect { width: diff.width.saturating_sub(1), ..diff };
         self.build_git_rows();
+        // a bar is bold while the mouse is on it or drags it
+        let hot = |d: Drag| self.drag == d || (self.drag == Drag::None && self.bar_hot == d);
+        let (side_hot, split_hot) = (hot(Drag::Sidebar), hot(Drag::DiffSplit));
         if side_w > 0 {
             self.draw_git_pane(self.files_area, buf);
+            let (bar, st) = style::bar(side_hot);
             for y in body.y..body.y + body.height {
-                buf[(body.x + side_w, y)].set_symbol("│").set_style(style::chrome());
+                buf[(body.x + side_w, y)].set_symbol(bar).set_style(st);
             }
         }
         self.diff.height = self.diff_area.height as usize;
@@ -192,6 +255,27 @@ impl App {
         self.diff.focused = self.focus == Focus::Diff;
         self.diff.highlight(&self.hl);
         (&self.diff).render(self.diff_area, buf);
+        // no marks in it: nearly every row of a diff is a change
+        if self.diff_bar.width > 0 {
+            let hot = self.over(self.diff_bar) || self.drag == Drag::DiffBar;
+            style::scrollbar(buf, (self.diff_bar.x, self.diff_bar.y), self.diff.height, self.diff.row_count(), self.diff.scroll, &[], hot);
+        }
+        // the two buttons in the diff: the arrow that folds a file, and [+] that adds a note
+        if let Some((mx, my)) = self.mouse.filter(|_| self.over(self.diff_area)) {
+            let (i, col) = (self.diff.scroll + (my - self.diff_area.y) as usize, mx - self.diff_area.x);
+            if self.diff.is_file_row(i) && col < 2 {
+                style::lit(buf, Rect { x: self.diff_area.x, y: my, width: 2, height: 1 });
+            } else if let Some((x, _)) = self.diff.plus_at(i).filter(|&(x, _)| col >= x && col < x + 3) {
+                style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: 3, height: 1 });
+            }
+        }
+        // the old and new sides have no line between them: one shows where the mouse can drag it
+        if split_hot {
+            let (bar, st) = style::bar(true);
+            for y in body.y..body.y + body.height {
+                buf[(self.diff_area.x + self.diff.half(), y)].set_symbol(bar).set_style(st);
+            }
+        }
         if self.diff.files.is_empty() {
             let msg = if self.args.is_empty() { " No changes. Everything is committed." } else { " No differences" };
             Line::styled(msg, style::chrome()).render(self.diff_area, buf);
@@ -227,6 +311,21 @@ impl App {
 
         let list = Rect { y: area.y + boxr.height, height: area.height.saturating_sub(boxr.height + 1), ..area };
         let footer = Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area };
+        // while the diff shows a commit, its whole message is under the list,
+        // which has room for a few words of it; going back to the working tree takes it away
+        let list = match self.commit() {
+            Some(hash) => {
+                if self.details.hash != hash {
+                    self.details = git::details(&hash);
+                }
+                let used = self.draw_details(Rect { y: list.y, ..list }, buf);
+                Rect { height: list.height - used, ..list }
+            }
+            None => list,
+        };
+        // the last column is the list's scrollbar
+        self.pane_bar = Rect { x: list.x + list.width.saturating_sub(1), width: list.width.min(1), ..list };
+        let list = Rect { width: list.width.saturating_sub(1), ..list };
         self.git_list = list;
         let h = list.height as usize;
         let current = self.diff.current_file();
@@ -235,6 +334,8 @@ impl App {
         } else if self.git_sel >= self.git_scroll + h {
             self.git_scroll = self.git_sel + 1 - h;
         }
+        let hot = self.over(self.pane_bar) || self.drag == Drag::PaneBar;
+        style::scrollbar(buf, (self.pane_bar.x, self.pane_bar.y), h, self.git_rows.len(), self.git_scroll, &[], hot);
         let shown_commit = self.commit();
         let shown_stash = self.shown_stash().map(|s| s.hash.clone());
         for (y, row) in self.git_rows.iter().enumerate().skip(self.git_scroll).take(h) {
@@ -252,18 +353,34 @@ impl App {
             };
             match row {
                 GitRow::Gap => {}
+                GitRow::More => draw(buf, Style::new(), vec![Span::styled("  … scroll for older commits", style::chrome())], vec![]),
                 GitRow::Heading(t, n) => {
                     // the colours of the section rules in the diff and of the counts in the status bar
                     let color = match *t {
-                        "Staged" => bold.fg(style::ADD),
-                        "Changes" => bold.fg(style::MOD),
+                        "Changes" | "Not pushed" => bold.fg(style::MOD),
+                        "To pull" => bold.fg(style::REMOTE),
                         "Conflicts" => bold.fg(style::DEL),
                         "Stashes" => bold.fg(style::STASH),
                         _ => bold,
                     };
-                    // the commit list is cut at 30: a count of 30 would not be the number of commits
-                    let count = if *t == "Commits" && *n >= 30 { String::new() } else { n.to_string() };
-                    Line::from(vec![Span::styled(format!(" {t} "), color), Span::styled(count, style::chrome())]).render(r, buf);
+                    // the lists are cut at 30 and 300: those counts would not be the number of commits
+                    let count = match *t {
+                        // "Commits" are the pushed ones of the newest 30: not a number worth showing
+                        "Commits" => String::new(),
+                        // not all of them are read yet
+                        "To pull" | "Not pushed" if *n >= self.commit_limit => String::new(),
+                        // older ones are read when the list is scrolled to its end
+                        "History" if self.file_log.as_ref().is_some_and(|l| l.more) => format!("{n}+"),
+                        _ => n.to_string(),
+                    };
+                    let title = match &self.file_log {
+                        Some(l) if *t == "History" => format!(" History of {}{} ", l.rel.rsplit('/').next().unwrap_or(&l.rel), if l.dir { "/" } else { "" }),
+                        _ => format!(" {t} "),
+                    };
+                    let room = (r.width as usize).saturating_sub(count.chars().count() + 1);
+                    let mut spans = style::fit(vec![Span::styled(title, color)], room);
+                    spans.push(Span::styled(count, style::chrome()));
+                    Line::from(spans).render(r, buf);
                 }
                 GitRow::File(i) => {
                     let file = &self.diff.files[*i];
@@ -299,7 +416,9 @@ impl App {
                         Section::Commit => "",
                         _ => "+",
                     };
-                    right.push(Span::styled(format!(" {button:1} "), st));
+                    // lit while the mouse is on the button itself
+                    let on = self.mouse.is_some_and(|(mx, my)| my == r.y && mx + 3 >= r.x + r.width && mx < r.x + r.width);
+                    right.push(Span::styled(format!(" {button:1} "), if on && !button.is_empty() { st.add_modifier(Modifier::REVERSED) } else { st }));
                     draw(buf, st, left, right);
                 }
                 GitRow::Stash(i) => {
@@ -310,15 +429,43 @@ impl App {
                     draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(stash.time)), style::chrome())]);
                 }
                 GitRow::Commit(i) => {
-                    let c = &self.recent[*i];
-                    let here = shown_commit.as_deref() == Some(c.hash.as_str());
+                    let c = &self.pane_commits()[*i];
+                    // a row with no hash heads a file's history: what is not committed
+                    let here = if c.hash.is_empty() { self.args.first().is_some_and(|a| a == "HEAD") } else { shown_commit.as_deref() == Some(c.hash.as_str()) };
                     let st = fill(here);
-                    // a filled yellow dot is a commit to push; the Push button has the same colour
-                    let dot = if c.unpushed { Span::styled("● ", Style::new().fg(style::MOD)) } else { Span::styled("○ ", style::chrome()) };
+                    // the arrows and colours of the Push and Pull buttons: ↑ is a commit to push, ↓ one to pull
+                    let dot = match (c.hash.is_empty(), c.unpushed, c.incoming) {
+                        (true, ..) => Span::styled("◌ ", Style::new().fg(style::MOD)),
+                        (_, true, _) => Span::styled("↑ ", Style::new().fg(style::MOD)),
+                        (_, _, true) => Span::styled("↓ ", Style::new().fg(style::REMOTE)),
+                        _ => Span::styled("○ ", style::chrome()),
+                    };
                     let (scope, rest) = c.subject.split_at(scope_len(&c.subject));
                     let left = vec![bar(here), dot, Span::styled(scope.to_string(), Style::new().fg(style::REMOTE)), Span::styled(rest.to_string(), st)];
-                    draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(c.time)), style::chrome())]);
+                    // in a file's history: the lines each commit added and removed, when there is room
+                    let mut right = vec![];
+                    if self.file_log.is_some() && r.width >= 34 {
+                        if c.added > 0 {
+                            right.push(Span::styled(format!("+{}", c.added), Style::new().fg(style::ADD)));
+                        }
+                        if c.removed > 0 {
+                            right.push(Span::styled(format!(" −{}", c.removed), Style::new().fg(style::DEL)));
+                        }
+                        right.push(Span::raw(" "));
+                    }
+                    right.push(Span::styled(format!("{:>3}  ", git::age(c.time)), style::chrome()));
+                    draw(buf, st, left, right);
                 }
+            }
+        }
+        // a lighter background under the mouse where a click opens something
+        if self.over(self.commit_box) {
+            style::hover(buf, self.commit_box);
+        }
+        if let Some((_, my)) = self.mouse.filter(|_| self.over(list)) {
+            let i = self.git_scroll + (my - list.y) as usize;
+            if matches!(self.git_rows.get(i), Some(GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_) | GitRow::More)) {
+                style::hover(buf, Rect { y: my, height: 1, ..list });
             }
         }
         // push and pull buttons at the bottom, when there is a remote to use them on
@@ -336,6 +483,72 @@ impl App {
         self.push_button = Rect { x: footer.x + 1, width: push.chars().count() as u16, ..footer };
         self.pull_button = Rect { x: footer.x + 3 + push.chars().count() as u16, width: pull.chars().count() as u16, ..footer };
         Line::from(vec![Span::raw(" "), Span::styled(push, push_st), Span::raw("  "), Span::styled(pull, pull_st)]).render(footer, buf);
+        for button in [self.push_button, self.pull_button] {
+            if self.over(button) {
+                style::hover(buf, button);
+            }
+        }
+    }
+
+    /// Draws the selected commit's message at the bottom of `list`: the
+    /// subject, who and when, then the body. Returns the rows it took, at
+    /// most two fifths of the list.
+    fn draw_details(&self, list: Rect, buf: &mut Buffer) -> u16 {
+        let d = &self.details;
+        let w = (list.width as usize).saturating_sub(2).max(1);
+        let short: String = d.hash.chars().take(7).collect();
+        let mut lines: Vec<Line> = textwrap::wrap(&d.subject, w).into_iter().map(|l| Line::styled(format!(" {l}"), style::focus())).collect();
+        lines.extend(textwrap::wrap(&format!("{}  {short}", d.who), w).into_iter().map(|l| Line::styled(format!(" {l}"), style::chrome())));
+        if !d.body.is_empty() {
+            lines.push(Line::default());
+        }
+        for l in &d.body {
+            // an empty line stays one: wrapping it would give none
+            lines.extend(if l.is_empty() { vec![Line::default()] } else { textwrap::wrap(l, w).into_iter().map(|l| Line::raw(format!(" {l}"))).collect() });
+        }
+        let room = (list.height * 2 / 5).saturating_sub(1) as usize;
+        if room < 2 {
+            return 0;
+        }
+        // what does not fit ends in …
+        if lines.len() > room {
+            lines.truncate(room);
+            lines[room - 1] = Line::styled(" …", style::chrome());
+            // no empty line right above the …
+            if lines[room - 2].width() == 0 {
+                lines.remove(room - 2);
+            }
+        }
+        let top = list.y + list.height - lines.len() as u16 - 1;
+        Line::styled("─".repeat(list.width as usize), style::chrome()).render(Rect { y: top, height: 1, ..list }, buf);
+        for (i, l) in lines.iter().enumerate() {
+            l.render(Rect { y: top + 1 + i as u16, height: 1, ..list }, buf);
+        }
+        lines.len() as u16 + 1
+    }
+
+    /// Reads the next older commits into the pane's list, when scrolling or
+    /// the keys brought its end into view, or with `now`, after a click on
+    /// the row that says there are more. Nothing is read before that.
+    fn more_commits(&mut self, now: bool) {
+        if !now && self.git_scroll + self.git_list.height as usize + 5 < self.git_rows.len() && self.git_sel + 5 < self.git_rows.len() {
+            return;
+        }
+        if let Some(log) = self.file_log.as_mut() {
+            if log.more {
+                let have = log.commits.iter().filter(|c| !c.hash.is_empty()).count();
+                let page = git::file_log(&log.rel, log.dir, self.state.remote, have, git::PAGE);
+                log.more = page.len() == git::PAGE;
+                log.commits.extend(page);
+            }
+            return;
+        }
+        let have = self.recent.iter().filter(|c| !c.incoming).count();
+        // fewer than were asked for: the list has them all
+        if have >= self.commit_limit {
+            self.recent.extend(git::older(self.state.remote, have, git::PAGE));
+            self.commit_limit = have + git::PAGE;
+        }
     }
 
     /// Enter in the git pane: show a file in the diff, or open a stash or a commit.
@@ -346,6 +559,11 @@ impl App {
                 self.focus = Focus::Diff;
             }
             Some(GitRow::Stash(i)) => self.act(Act::ShowStash(self.stashes[i].id.clone()))?,
+            // a commit of a file's history is on screen already: enter moves the keys to it
+            Some(GitRow::Commit(_)) if self.file_log.is_some() => {
+                self.preview_file_log()?;
+                self.focus = Focus::Diff;
+            }
             Some(GitRow::Commit(i)) => self.act(Act::ShowCommit(self.recent[i].hash.clone()))?,
             _ => {}
         }
@@ -356,14 +574,35 @@ impl App {
     fn git_more(&mut self, i: usize) -> Result<()> {
         match self.git_rows.get(i).cloned() {
             Some(GitRow::Stash(s)) => self.act(Act::StashMenu(self.stashes[s].id.clone())),
-            Some(GitRow::Commit(c)) => self.act(Act::CommitMenu(self.recent[c].hash.clone())),
+            Some(GitRow::Commit(c)) => {
+                let c = self.pane_commits()[c].clone();
+                let Some(log) = &self.file_log else { return self.act(Act::CommitMenu(c.hash)) };
+                // what is not committed has no commit to act on
+                if c.hash.is_empty() {
+                    return Ok(());
+                }
+                // in a file's history: what can be done with this version of the file, then with the commit
+                let short: String = c.hash.chars().take(7).collect();
+                let name = log.rel.rsplit('/').next().unwrap_or(&log.rel).to_string();
+                let mut paths = vec![c.path.clone()];
+                if c.path != log.rel {
+                    paths.push(log.rel.clone());
+                }
+                let mut items = vec![crate::picker::item(format!("Changes to {name} since {short}"), "", Act::SinceCommit(c.hash.clone(), paths))];
+                if !log.dir {
+                    items.push(crate::picker::item(format!("Restore {name} as it was in {short}"), "", Act::RestoreFile(c.hash.clone(), c.path.clone(), log.rel.clone())));
+                }
+                items.extend(actions::commit_items(&c.hash));
+                self.picker = Some(Picker::new(short, items));
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 
     /// Puts the diff cursor on the file selected in the git pane, so stage
     /// and discard act on it.
-    fn git_target(&mut self) -> bool {
+    pub fn git_target(&mut self) -> bool {
         if let Some(GitRow::File(f)) = self.git_rows.get(self.git_sel) {
             let f = *f;
             self.diff.goto_file(f);
@@ -397,6 +636,8 @@ impl App {
                     }
                     if matches!(s.git_rows[i as usize], GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_)) {
                         s.git_sel = i as usize;
+                        // in a file's history the diff follows the selected commit
+                        s.pane_preview = s.file_log.is_some();
                         return;
                     }
                 }
@@ -404,6 +645,7 @@ impl App {
             match k.code {
                 KeyCode::Down | KeyCode::Char('j') => return {
                     let _: () = step(self, 1);
+                    self.more_commits(false);
                     Ok(())
                 },
                 KeyCode::Up | KeyCode::Char('k') => return {
@@ -445,6 +687,8 @@ impl App {
             KeyCode::Char('c') if ctrl => Act::Copy,
             KeyCode::Char('y') => Act::Copy,
             KeyCode::Char('v') => Act::Mark,
+            // ctrl+z undoes on every tab; u is the same key without the modifier
+            KeyCode::Char('z') if ctrl => Act::Undo,
             KeyCode::Char('u') => Act::Undo,
             KeyCode::Char('/') => Act::Find,
             KeyCode::Char('n' | 'N') => {
@@ -495,8 +739,17 @@ impl App {
 
     pub fn changes_mouse(&mut self, m: MouseEvent) -> Result<()> {
         let inside = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+        // the bar the mouse is on: right of the git pane, or where the diff's old and new sides meet
+        let bar = if self.files_area.width > 0 && m.column == self.files_area.x + self.files_area.width && inside(Rect { width: self.files_area.width + 1, ..self.files_area }) {
+            Drag::Sidebar
+        } else if self.diff.shown() == crate::diff::Mode::Split && inside(self.diff_area) && m.column == self.diff_area.x + self.diff.half() {
+            Drag::DiffSplit
+        } else {
+            Drag::None
+        };
         match m.kind {
             MouseEventKind::Moved => {
+                self.bar_hot = bar;
                 self.git_hover = inside(self.git_list).then(|| self.git_scroll + (m.row - self.git_list.y) as usize);
                 self.diff.hover = None;
                 if inside(self.diff_area) {
@@ -524,13 +777,30 @@ impl App {
                 let max = self.git_rows.len().saturating_sub(self.git_list.height as usize);
                 self.git_scroll = if down { (self.git_scroll + 3).min(max) } else { self.git_scroll.saturating_sub(3) };
                 self.git_sel = self.git_sel.clamp(self.git_scroll, self.git_scroll + self.git_list.height as usize - 1);
+                if down {
+                    self.more_commits(false);
+                }
+            }
+            // a scrollbar: a press or a drag puts that part of the list in the middle
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if self.drag == Drag::DiffBar || (inside(self.diff_bar) && self.drag == Drag::None && matches!(m.kind, MouseEventKind::Down(_))) =>
+            {
+                self.drag = Drag::DiffBar;
+                let top = style::scrollbar_top(m.row.saturating_sub(self.diff_bar.y) as usize, self.diff.height, self.diff.row_count());
+                self.diff.scroll_by(top as isize - self.diff.scroll as isize);
+            }
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if self.drag == Drag::PaneBar || (inside(self.pane_bar) && self.drag == Drag::None && matches!(m.kind, MouseEventKind::Down(_))) =>
+            {
+                self.drag = Drag::PaneBar;
+                let h = self.git_list.height as usize;
+                self.git_scroll = style::scrollbar_top(m.row.saturating_sub(self.pane_bar.y) as usize, h, self.git_rows.len());
+                self.git_sel = self.git_sel.clamp(self.git_scroll, self.git_scroll + h.max(1) - 1);
+                self.more_commits(false);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.sidebar && m.column == self.files_area.x + self.files_area.width && inside(Rect { width: self.files_area.width + 1, ..self.files_area }) {
-                    self.drag = Drag::Sidebar;
-                } else if self.diff.shown() == crate::diff::Mode::Split && inside(self.diff_area) && m.column == self.diff_area.x + self.diff.half() {
-                    // the column where the old and new sides meet
-                    self.drag = Drag::DiffSplit;
+                if bar != Drag::None {
+                    self.drag = bar;
                 } else if inside(self.commit_box) {
                     // the box reads "Back to working tree" while another diff is shown
                     self.act(if self.args.is_empty() { Act::Commit } else { Act::WorkingTree })?;
@@ -541,10 +811,15 @@ impl App {
                 } else if inside(self.git_list) {
                     self.focus = Focus::Git;
                     let i = self.git_scroll + (m.row - self.git_list.y) as usize;
+                    if self.git_rows.get(i) == Some(&GitRow::More) {
+                        self.more_commits(true);
+                    }
                     if !matches!(self.git_rows.get(i), Some(GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_))) {
                         return Ok(());
                     }
                     self.git_sel = i;
+                    // the selection stays on this row's commit when opening it puts other rows above
+                    self.git_key = self.git_key_at(&self.git_rows, i).map(|k| (i, k));
                     // the + or − button at the right edge stages or unstages
                     let on_button = m.column + 3 >= self.git_list.x + self.git_list.width;
                     if let Some(GitRow::File(f)) = self.git_rows.get(i).cloned() {
@@ -552,6 +827,9 @@ impl App {
                         if on_button {
                             self.act(Act::StageFile)?;
                         }
+                    } else if self.file_log.is_some() && matches!(self.git_rows.get(i), Some(GitRow::Commit(_))) {
+                        // a click in a file's history shows that commit and keeps the keys in the list
+                        self.pane_preview = true;
                     } else {
                         self.git_open()?;
                     }
@@ -598,8 +876,11 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag == Drag::Sidebar => {
-                let x = m.column.saturating_sub(self.files_area.x) as u32;
-                self.sidebar_w = (x * 1000 / self.diff_area.right().saturating_sub(self.files_area.x).max(1) as u32).clamp(100, 700) as u16;
+                // the pane keeps the 16 columns it needs to show, and the diff its 40
+                let total = self.diff_area.right().saturating_sub(self.files_area.x).max(1) as u32;
+                let x = (m.column.saturating_sub(self.files_area.x) as u32).clamp(16, total.saturating_sub(41).max(16));
+                // rounded up, so the bar is on the mouse's column
+                self.sidebar_w = (x * 1000).div_ceil(total).min(700) as u16;
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag == Drag::DiffSplit => {
                 let x = m.column.saturating_sub(self.diff_area.x) as u32;
@@ -607,6 +888,7 @@ impl App {
             }
             MouseEventKind::Up(_) => {
                 self.drag = Drag::None;
+                self.bar_hot = bar;
                 self.diff_drag = false;
                 if self.diff.anchor == Some(self.diff.cursor) {
                     self.diff.anchor = None;

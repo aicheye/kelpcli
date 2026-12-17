@@ -16,6 +16,67 @@ const TAB: usize = 4;
 /// selected text; one step lighter than the cursor line
 const SELECTION: Color = Color::Indexed(239);
 
+/// The commit that last changed a line. No hash: the line is not committed yet.
+#[derive(Clone, Default, PartialEq)]
+pub struct BlameLine {
+    pub hash: String,
+    pub who: String,
+    pub time: u64,
+    pub subject: String,
+}
+
+/// `git blame` of the text in the editor, and that text: an edit makes it stale.
+pub struct Blame {
+    text: Vec<String>,
+    pub lines: Vec<BlameLine>,
+}
+
+/// How wide the blame column is: an age, a name and a space.
+const BLAME_W: u16 = 14;
+
+/// Marks for the lines of `new` against `base`, as `style::mark_cells`
+/// draws them: 1 added, 2 changed, 3 lines removed below, 4 changed with
+/// lines removed below. One more than the lines, for a removal at the end.
+/// With them, how many lines were added, changed and removed: an edited
+/// line counts once, as changed, not as one added and one removed.
+pub fn change_marks(base: &[String], new: &[String]) -> (Vec<u8>, [usize; 3]) {
+    let mut m = vec![0u8; new.len() + 1];
+    let (mut added, mut changed, mut removed) = (0, 0, 0);
+    // a foot under line `at`, which keeps its own bar if it is a changed line
+    let foot = |m: &mut Vec<u8>, at: usize| {
+        m[at] = match m[at] {
+            0 => 3,
+            2 => 4,
+            other => other,
+        }
+    };
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, base, new) {
+        match op {
+            similar::DiffOp::Insert { new_index, new_len, .. } => {
+                m[new_index..new_index + new_len].fill(1);
+                added += new_len;
+            }
+            // old lines replaced by new ones: as many are changed as both sides have,
+            // the rest of the new side is added, the rest of the old side removed
+            similar::DiffOp::Replace { new_index, new_len, old_len, .. } => {
+                let both = old_len.min(new_len);
+                m[new_index..new_index + both].fill(2);
+                m[new_index + both..new_index + new_len].fill(1);
+                (changed, added, removed) = (changed + both, added + new_len - both, removed + old_len - both);
+                if old_len > both {
+                    foot(&mut m, new_index + both - 1);
+                }
+            }
+            similar::DiffOp::Delete { new_index, old_len, .. } => {
+                foot(&mut m, new_index.saturating_sub(1));
+                removed += old_len;
+            }
+            _ => {}
+        }
+    }
+    (m, [added, changed, removed])
+}
+
 pub struct Editor {
     pub path: PathBuf,
     /// keys type text. After esc they are commands, as on the other tabs
@@ -35,6 +96,8 @@ pub struct Editor {
     base: Option<Vec<String>>,
     mark: Vec<u8>,
     marked: Vec<String>,
+    /// how many lines of the text are added, changed and removed against that file; None outside git
+    pub delta: Option<[usize; 3]>,
     /// the file's time on disk when read or saved
     mtime: Option<std::time::SystemTime>,
     /// the time on disk of a change already reported, so it is said once
@@ -44,6 +107,12 @@ pub struct Editor {
     pub area: Rect,
     gutter: u16,
     dragging: bool,
+    /// the mouse holds the scrollbar
+    scrolling: bool,
+    /// the mouse is on the scrollbar
+    pub hot: bool,
+    /// who last changed each line, shown left of the line numbers
+    pub blame: Option<Blame>,
     /// whether the view keeps the cursor in sight; the wheel turns this
     /// off, and the cursor moving turns it on again
     follow: bool,
@@ -178,12 +247,16 @@ impl Editor {
             base: git_base(&path),
             mark: vec![],
             marked: vec![],
+            delta: None,
             mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
             warned: None,
             gone: false,
             area: Rect::default(),
             gutter: 0,
             dragging: false,
+            scrolling: false,
+            hot: false,
+            blame: None,
             follow: true,
             seen: (0, 0),
             last_click: None,
@@ -549,6 +622,16 @@ impl Editor {
             let x = (m.column.saturating_sub(a.x + me.gutter)) as usize + me.left;
             (r, char_at(&me.ta.lines()[r], x))
         };
+        // the scrollbar: a press or a drag puts that part of the file in the middle of the view
+        let on_bar = inside && m.column == a.x + a.width - 1;
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) && on_bar {
+            self.scrolling = true;
+        }
+        if self.scrolling && matches!(m.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)) {
+            self.top = style::scrollbar_top(m.row.saturating_sub(a.y) as usize, a.height as usize, self.ta.lines().len());
+            self.follow = false;
+            return;
+        }
         match m.kind {
             MouseEventKind::ScrollDown if inside => {
                 // stop at the last line at the bottom of the view
@@ -600,6 +683,7 @@ impl Editor {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                self.scrolling = false;
                 self.dragging = false;
                 if self.ta.selection_range().is_some_and(|(a, b)| a == b) {
                     self.ta.cancel_selection();
@@ -607,6 +691,44 @@ impl Editor {
             }
             _ => {}
         }
+    }
+
+    /// Shows or hides who last changed each line. The blame is of the text
+    /// here, saved or not, so its lines match the ones on screen.
+    pub fn toggle_blame(&mut self) -> Result<bool> {
+        if self.blame.take().is_some() {
+            return Ok(false);
+        }
+        use std::io::Write;
+        let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) else { anyhow::bail!("No file to blame") };
+        let mut git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["blame", "--line-porcelain", "--contents", "-", "--"])
+            .arg(name)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let text = self.ta.lines().join("\n") + "\n";
+        // git reads all of it before it answers, so writing first cannot block
+        git.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+        let out = git.wait_with_output()?;
+        if !out.status.success() {
+            anyhow::bail!("{} is in no commit yet", self.name());
+        }
+        let lines = parse_blame(&String::from_utf8_lossy(&out.stdout));
+        if lines.len() != self.ta.lines().len() {
+            anyhow::bail!("git blame gave {} lines for {} here", lines.len(), self.ta.lines().len());
+        }
+        self.blame = Some(Blame { text: self.ta.lines().to_vec(), lines });
+        Ok(true)
+    }
+
+    /// The commit that last changed the cursor's line, when the blame is shown.
+    pub fn blame_at_cursor(&self) -> Option<&BlameLine> {
+        self.blame.as_ref()?.lines.get(self.ta.cursor().0).filter(|b| !b.hash.is_empty())
     }
 
     /// Marks for the gutter from the file as staged in git: 1 added,
@@ -617,20 +739,8 @@ impl Editor {
             return;
         }
         let new = self.ta.lines();
-        let mut m = vec![0u8; new.len() + 1];
-        for op in similar::capture_diff_slices(similar::Algorithm::Myers, base, new) {
-            match op {
-                similar::DiffOp::Insert { new_index, new_len, .. } => m[new_index..new_index + new_len].fill(1),
-                similar::DiffOp::Replace { new_index, new_len, .. } => m[new_index..new_index + new_len].fill(2),
-                similar::DiffOp::Delete { new_index, .. } => {
-                    let at = new_index.saturating_sub(1);
-                    if m[at] == 0 {
-                        m[at] = 3;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (m, delta) = change_marks(base, new);
+        self.delta = Some(delta);
         self.mark = m;
         // keeps the allocations of the copy made last time
         new.clone_into(&mut self.marked);
@@ -641,9 +751,20 @@ impl Editor {
         self.area = area;
         let n = self.ta.lines().len();
         let numw = n.to_string().len().max(3);
-        self.gutter = numw as u16 + 2;
+        // a blame of other text than this is stale: an edit hides it
+        if self.blame.as_ref().is_some_and(|b| b.text != self.ta.lines()) {
+            self.blame = None;
+        }
+        // a narrow editor has room for the age only
+        let blame_w = match self.blame {
+            Some(_) if area.width >= 60 => BLAME_W,
+            Some(_) => 4,
+            None => 0,
+        };
+        self.gutter = blame_w + numw as u16 + 2;
         let h = area.height as usize;
-        let w = area.width.saturating_sub(self.gutter) as usize;
+        // the last column is the scrollbar
+        let w = area.width.saturating_sub(self.gutter + 1) as usize;
         let ratatui_textarea::DataCursor(cr, cc) = self.ta.cursor();
         // keep the cursor in view, with a margin above and below
         let margin = (h / 6).min(3);
@@ -682,15 +803,21 @@ impl Editor {
                 buf.set_style(row, Style::new().bg(style::SEL));
             }
             let num_style = if is_cur { style::focus() } else { style::chrome() };
-            buf.set_string(area.x, row.y, format!("{:>numw$}  ", r + 1), num_style);
+            // who last changed the line and how long ago, on the first line of each run of one commit
+            if let (true, Some(b)) = (blame_w > 0, self.blame.as_ref().and_then(|b| b.lines.get(r))) {
+                let first = y == 0 || self.blame.as_ref().and_then(|x| x.lines.get(r - 1)) != Some(b);
+                let label = match (first, b.hash.is_empty()) {
+                    (false, _) => String::new(),
+                    (true, true) => "  ◌ no commit".into(),
+                    (true, false) => format!("{:>3} {}", crate::git::age(b.time), b.who),
+                };
+                buf.set_stringn(area.x, row.y, label, blame_w as usize - 1, num_style);
+            }
+            buf.set_string(area.x + blame_w, row.y, format!("{:>numw$}  ", r + 1), num_style);
             // a bar for added or changed lines, as desktop editors show
-            let (bar, c) = match self.mark.get(r) {
-                Some(1) => ("▎", style::ADD),
-                Some(2) => ("▎", style::MOD),
-                Some(3) => ("▁", style::DEL),
-                _ => (" ", style::GREY),
-            };
-            buf.set_string(area.x + numw as u16, row.y, bar, Style::new().fg(c));
+            for (i, (sign, c)) in style::mark_cells(self.mark.get(r).copied().unwrap_or(0)).into_iter().enumerate() {
+                buf.set_string(area.x + blame_w + numw as u16 + i as u16, row.y, sign, Style::new().fg(c));
+            }
             // the text, coloured, shifted left by the horizontal scroll
             let mut col = 0usize;
             let x0 = area.x + self.gutter;
@@ -758,6 +885,20 @@ impl Editor {
         if n == 1 && lines[0].is_empty() {
             buf.set_string(area.x + self.gutter, area.y, "Empty file", style::chrome().add_modifier(Modifier::ITALIC));
         }
+        // after the cursor's line, the commit that last changed it
+        if let (Some(b), Some(y)) = (self.blame_at_cursor(), cr.checked_sub(self.top).filter(|&y| y < h)) {
+            let end = col_of(&lines[cr], lines[cr].chars().count()).saturating_sub(self.left) + 3;
+            let note = format!("{}  {:.7}", b.subject, b.hash);
+            if end + 12 < w {
+                let x = area.x + self.gutter + end as u16;
+                buf.set_stringn(x, area.y + y as u16, note, w - end, style::chrome().add_modifier(Modifier::ITALIC));
+            }
+        }
+        // the scrollbar: a lighter part for the lines on screen, and a mark
+        // in each row that stands for lines that differ from git
+        if area.width > self.gutter + 1 {
+            style::scrollbar(buf, (area.x + area.width - 1, area.y), h, n, self.top, &self.mark, self.hot);
+        }
         let y = cr.checked_sub(self.top).filter(|&y| y < h)?;
         focused.then(|| Position::new(area.x + self.gutter + (ccol - self.left) as u16, area.y + y as u16))
     }
@@ -788,7 +929,30 @@ pub fn is_text(path: &std::path::Path) -> bool {
 
 /// The file as staged in git (the index), or None outside git. A new file
 /// has an empty base, so every line shows as added.
-fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
+/// The lines of `git blame --line-porcelain`: a header per line of the file
+/// ("<hash> <line then> <line now>"), its fields, then the line after a tab.
+fn parse_blame(out: &str) -> Vec<BlameLine> {
+    let (mut lines, mut cur) = (vec![], BlameLine::default());
+    for l in out.lines() {
+        if l.starts_with('\t') {
+            lines.push(std::mem::take(&mut cur));
+        } else if let Some(who) = l.strip_prefix("author ") {
+            cur.who = who.to_string();
+        } else if let Some(t) = l.strip_prefix("author-time ") {
+            cur.time = t.parse().unwrap_or(0);
+        } else if let Some(s) = l.strip_prefix("summary ") {
+            cur.subject = s.to_string();
+        } else if cur.hash.is_empty() && l.split(' ').next().is_some_and(|h| h.len() >= 40 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            // forty zeros stand for a line that is not committed
+            let hash = l.split(' ').next().unwrap_or("");
+            cur.hash = if hash.bytes().all(|b| b == b'0') { String::new() } else { hash.to_string() };
+            cur.who.clear();
+        }
+    }
+    lines
+}
+
+pub fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     let inside = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--is-inside-work-tree"]).output().ok()?;
@@ -805,6 +969,31 @@ fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn blame_and_change_marks() {
+        // two lines of one commit, then a line that is not committed
+        let h = "a".repeat(40);
+        let out = format!(
+            "{h} 1 1 2\nauthor Ada\nauthor-time 100\nsummary First\nfilename f\n\tone\n{h} 2 2\nauthor Ada\nauthor-time 100\nsummary First\n\ttwo\n{} 3 3 1\nauthor Not Committed Yet\nauthor-time 200\nsummary x\n\tthree\n",
+            "0".repeat(40)
+        );
+        let b = super::parse_blame(&out);
+        assert_eq!(b.len(), 3);
+        assert_eq!((b[0].hash.as_str(), b[0].who.as_str(), b[0].time, b[0].subject.as_str()), (h.as_str(), "Ada", 100, "First"));
+        assert!(b[0] == b[1] && b[2].hash.is_empty());
+        // changed, kept, added; the removed line leaves a mark on the line above it
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(super::change_marks(&v("a b c d"), &v("A b c x y")), (vec![2, 0, 0, 2, 1, 0], [1, 2, 0]));
+        assert_eq!(super::change_marks(&v("a b c"), &v("a c n")), (vec![3, 0, 1, 0], [1, 0, 1]));
+        // one line edited and the two after it deleted: one changed line with a foot, two removed
+        assert_eq!(super::change_marks(&v("a b c d e"), &v("a B e")), (vec![0, 4, 0, 0], [0, 1, 2]));
+        // a press on a scrollbar row shows that part of the file, and stops at its end
+        assert_eq!(crate::style::scrollbar_top(0, 10, 100), 0);
+        assert_eq!(crate::style::scrollbar_top(5, 10, 100), 45);
+        assert_eq!(crate::style::scrollbar_top(9, 10, 100), 85);
+        assert_eq!(crate::style::scrollbar_top(9, 10, 4), 0);
+    }
     #[test]
     fn ctrl_w_deletes_word() {
         let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());

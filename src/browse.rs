@@ -33,6 +33,9 @@ pub enum Preview {
     None,
     Dir(Vec<Entry>),
     Text(Vec<Line<'static>>),
+    /// A text file: its lines, their colours as far as they were shown, and
+    /// a mark per line that differs from git, as `edit::change_marks` gives them.
+    File { name: String, lines: Vec<String>, colours: Box<crate::syntax::Incremental>, marks: Vec<u8> },
     /// an image and a line under it, such as "Page 1 of 12"
     Image(Box<StatefulProtocol>, Option<String>),
     Loading,
@@ -74,6 +77,10 @@ pub struct Browse {
     pub preview_area: Rect,
     /// the two column borders, in thousandths of the width
     pub borders: [u16; 2],
+    /// the border under the mouse or being dragged: it is drawn bold
+    pub hot_border: Option<usize>,
+    /// where the mouse is: the row under it is drawn lighter
+    pub mouse: Option<(u16, u16)>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -147,6 +154,8 @@ impl Browse {
             list_area: Rect::default(),
             preview_area: Rect::default(),
             borders: [125, 625],
+            hot_border: None,
+            mouse: None,
         };
         b.load();
         b
@@ -329,6 +338,10 @@ impl Browse {
             return;
         };
         if self.preview_for.as_ref() == Some(&e.path) {
+            // colour the lines that scrolling brought into view, and some past them
+            if let Preview::File { name, lines, colours, .. } = &mut self.preview {
+                colours.update(hl, name, lines, self.preview_scroll + self.preview_area.height as usize + 40);
+            }
             return;
         }
         self.preview_for = Some(e.path.clone());
@@ -344,7 +357,7 @@ impl Browse {
         let ext = e.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let kind = crate::preview::kind(&ext);
         if kind == crate::preview::Kind::Text {
-            self.preview = text_preview(&e, hl);
+            self.preview = text_preview(&e, hl, self.git.contains_key(&e.path));
             if !matches!(self.preview, Preview::Info(_)) {
                 return;
             }
@@ -447,9 +460,21 @@ impl Browse {
     }
 
     fn list(&self, buf: &mut Buffer, area: Rect, entries: &[Entry], sel: Option<usize>, scroll: usize, current: bool) {
+        // the last column is a scrollbar, except in the parent column, which follows the folder you are in
+        let bar = area != self.parent_area;
+        let rows = Rect { width: area.width.saturating_sub(u16::from(bar)), ..area };
+        if bar && area.width > 1 {
+            let col = Rect { x: area.x + area.width - 1, width: 1, ..area };
+            let hot = self.mouse.is_some_and(|m| col.contains(m.into()));
+            style::scrollbar(buf, (col.x, col.y), area.height as usize, entries.len(), scroll, &[], hot);
+        }
         for (y, e) in entries.iter().skip(scroll).take(area.height as usize).enumerate() {
-            let r = Rect { y: area.y + y as u16, height: 1, ..area };
+            let r = Rect { y: area.y + y as u16, height: 1, ..rows };
             self.row(buf, r, e, sel == Some(scroll + y), current);
+            // a click on a row of any column selects or opens it
+            if self.mouse.is_some_and(|m| r.contains(m.into())) {
+                style::hover(buf, r);
+            }
         }
     }
 
@@ -458,14 +483,16 @@ impl Browse {
         let at = |b: u16| (area.width as u32 * b as u32 / 1000) as u16;
         // narrow windows drop the parent column, then the preview
         let pw = if area.width < 80 { 0 } else { at(self.borders[0]) };
-        let lw = if area.width < 50 { area.width } else if area.width < 80 { area.width * 3 / 5 } else { at(self.borders[1]).saturating_sub(pw) };
+        // with two columns the border right of the list moves too
+        let lw = if area.width < 50 { area.width } else if area.width < 80 { at(self.borders[1]).clamp(10, area.width - 10) } else { at(self.borders[1]).saturating_sub(pw) };
         self.parent_area = Rect { width: pw, ..area };
         let gap = u16::from(pw > 0);
         self.list_area = Rect { x: area.x + pw + gap, width: lw.saturating_sub(gap), ..area };
         self.preview_area = Rect { x: area.x + pw + lw + 1, width: area.width.saturating_sub(pw + lw + 1), ..area };
-        for x in [area.x + pw, area.x + pw + lw].into_iter().filter(|&x| x > area.x && x < area.x + area.width) {
+        for (i, x) in [area.x + pw, area.x + pw + lw].into_iter().enumerate().filter(|&(_, x)| x > area.x && x < area.x + area.width) {
+            let (bar, st) = style::bar(self.hot_border == Some(i));
             for y in area.y..area.y + area.height {
-                buf[(x, y)].set_symbol("│").set_style(style::chrome());
+                buf[(x, y)].set_symbol(bar).set_style(st);
             }
         }
         let h = area.height as usize;
@@ -495,8 +522,36 @@ impl Browse {
             Preview::Loading => Line::styled("Loading…", style::chrome()).render(pa, buf),
             Preview::Info(s) => Line::styled(s.clone(), style::chrome()).render(pa, buf),
             Preview::Text(lines) => {
+                self.preview_scroll = self.preview_scroll.min(lines.len().saturating_sub(pa.height as usize));
                 for (y, l) in lines.iter().skip(self.preview_scroll).take(pa.height as usize).enumerate() {
-                    l.clone().render(Rect { y: pa.y + y as u16, height: 1, ..pa }, buf);
+                    l.clone().render(Rect { y: pa.y + y as u16, width: pa.width.saturating_sub(1), height: 1, ..pa }, buf);
+                }
+                if pa.width > 2 {
+                    let bar = Rect { x: pa.x + pa.width - 1, width: 1, ..pa };
+                    let hot = self.mouse.is_some_and(|m| bar.contains(m.into()));
+                    style::scrollbar(buf, (bar.x, bar.y), pa.height as usize, lines.len(), self.preview_scroll, &[], hot);
+                }
+            }
+            Preview::File { lines, colours, marks, .. } => {
+                let h = pa.height as usize;
+                self.preview_scroll = self.preview_scroll.min(lines.len().saturating_sub(h));
+                // the first two columns hold the marks of a line that differs from git, as in the editor
+                for (y, l) in lines.iter().enumerate().skip(self.preview_scroll).take(h) {
+                    let row = Rect { y: pa.y + (y - self.preview_scroll) as u16, height: 1, ..pa };
+                    for (i, (sign, c)) in style::mark_cells(marks.get(y).copied().unwrap_or(0)).into_iter().enumerate() {
+                        buf.set_string(row.x + i as u16, row.y, sign, Style::new().fg(c));
+                    }
+                    let line = match colours.colours.get(y) {
+                        Some(spans) => Line::from(spans.clone()),
+                        None => Line::raw(l.replace('\t', "    ")),
+                    };
+                    line.render(Rect { x: row.x + 2, width: row.width.saturating_sub(3), ..row }, buf);
+                }
+                // and the last column shows where in the file those lines are
+                if pa.width > 2 {
+                    let bar = Rect { x: pa.x + pa.width - 1, width: 1, ..pa };
+                    let hot = self.mouse.is_some_and(|m| bar.contains(m.into()));
+                    style::scrollbar(buf, (bar.x, bar.y), h, lines.len(), self.preview_scroll, marks, hot);
                 }
             }
             Preview::Image(p, caption) => {
@@ -508,12 +563,23 @@ impl Browse {
             }
             Preview::Dir(v) => {
                 let v = std::mem::take(v);
+                self.preview_scroll = self.preview_scroll.min(v.len().saturating_sub(pa.height as usize));
                 self.list(buf, self.preview_area, &v, None, self.preview_scroll, false);
                 if v.is_empty() {
                     Line::styled("Empty folder", style::chrome()).render(pa, buf);
                 }
                 self.preview = Preview::Dir(v);
             }
+        }
+    }
+
+    /// How many lines or entries the preview scrolls through; None when it does not scroll.
+    pub fn preview_len(&self) -> Option<usize> {
+        match &self.preview {
+            Preview::File { lines, .. } => Some(lines.len()),
+            Preview::Text(lines) => Some(lines.len()),
+            Preview::Dir(v) => Some(v.len()),
+            _ => None,
         }
     }
 
@@ -566,11 +632,13 @@ fn filter_match(name: &str, filter: &str) -> Option<(usize, usize)> {
     Some((at, at + q.len()))
 }
 
-fn text_preview(e: &Entry, hl: &Highlighter) -> Preview {
+/// `changed`: git lists the file as changed, so its lines get marks.
+fn text_preview(e: &Entry, hl: &Highlighter, changed: bool) -> Preview {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(&e.path) else { return Preview::Info("Can't open this file".into()) };
     let mut bytes = Vec::new();
     let _ = f.by_ref().take(128 * 1024).read_to_end(&mut bytes);
+    let cut = bytes.len() >= 128 * 1024;
     if bytes.contains(&0) {
         return Preview::Info(format!("Binary file, {}", human_size(e.size)));
     }
@@ -581,9 +649,21 @@ fn text_preview(e: &Entry, hl: &Highlighter) -> Preview {
         }
     // as the editor reads it: Latin-1 when it is not UTF-8, and no byte-order mark
     let (text, _) = crate::edit::decode(&bytes);
-    let lines: Vec<&str> = text.strip_prefix('\u{feff}').unwrap_or(&text).lines().take(400).collect();
-    let name = e.path.to_string_lossy();
-    Preview::Text(hl.lines(&name, &lines).into_iter().map(Line::from).collect())
+    let lines: Vec<String> = text.strip_prefix('\u{feff}').unwrap_or(&text).lines().map(String::from).collect();
+    let marks = match changed.then(|| crate::edit::git_base(&e.path)).flatten() {
+        Some(mut base) => {
+            // a file read in part: the rest of the old file is not "removed"
+            if cut {
+                base.truncate(lines.len());
+            }
+            crate::edit::change_marks(&base, &lines).0
+        }
+        None => vec![],
+    };
+    let mut colours = Box::<crate::syntax::Incremental>::default();
+    let name = e.path.to_string_lossy().into_owned();
+    colours.update(hl, &name, &lines, 100);
+    Preview::File { name, lines, colours, marks }
 }
 
 // file operations, run on the selected or marked paths

@@ -674,24 +674,131 @@ pub struct Commit {
     pub time: u64,
     /// on no branch of a remote yet
     pub unpushed: bool,
+    /// on the upstream branch and not pulled yet
+    pub incoming: bool,
+    /// in the history of a file: the path the file had in this commit
+    pub path: String,
+    /// and the path it had before, when this commit renamed it
+    pub old: Option<String>,
+    /// and the lines this commit added to it and removed from it
+    pub added: usize,
+    pub removed: usize,
 }
 
-/// The newest 30 commits. With `remote`, the ones no remote branch has are marked.
-pub fn recent(remote: bool) -> Vec<Commit> {
-    let local: std::collections::HashSet<String> = if remote {
-        git(&["rev-list", "--max-count=30", "HEAD", "--not", "--remotes"]).unwrap_or_default().lines().map(String::from).collect()
-    } else {
-        Default::default()
+/// The newest `max` commits that no branch of a remote has. Empty without a remote.
+fn unpushed(remote: bool, max: usize) -> std::collections::HashSet<String> {
+    if !remote {
+        return Default::default();
+    }
+    git(&["rev-list", &format!("--max-count={max}"), "HEAD", "--not", "--remotes"]).unwrap_or_default().lines().map(String::from).collect()
+}
+
+/// The newest `max` commits. With `remote`, the ones no remote branch has
+/// are marked. With `behind`, the commits of the upstream branch that are
+/// not here yet come first, marked as incoming.
+pub fn recent(remote: bool, behind: bool, max: usize) -> Vec<Commit> {
+    let local = unpushed(remote, max);
+    let count = format!("-{max}");
+    let log = |range: &[&str], incoming: bool| -> Vec<Commit> {
+        git(&[&["log", &count, "--format=%H\t%ct\t%s"], range].concat())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut p = l.splitn(3, '\t');
+                let (hash, time, subject) = (p.next()?.to_string(), p.next()?.parse().unwrap_or(0), p.next()?.to_string());
+                Some(Commit { unpushed: !incoming && local.contains(&hash), incoming, hash, subject, time, ..Default::default() })
+            })
+            .collect()
     };
-    git(&["log", "-30", "--format=%H\t%ct\t%s"])
+    let mut all = if behind { log(&["HEAD..@{upstream}"], true) } else { vec![] };
+    all.extend(log(&[], false));
+    all
+}
+
+/// The `n` commits after the newest `skip`: the next page of the list, read when its end is scrolled to.
+pub fn older(remote: bool, skip: usize, n: usize) -> Vec<Commit> {
+    let local = unpushed(remote, skip + n);
+    git(&["log", &format!("--skip={skip}"), &format!("-{n}"), "--format=%H\t%ct\t%s"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
             let mut p = l.splitn(3, '\t');
             let (hash, time, subject) = (p.next()?.to_string(), p.next()?.parse().unwrap_or(0), p.next()?.to_string());
-            Some(Commit { unpushed: local.contains(&hash), hash, subject, time })
+            Some(Commit { unpushed: local.contains(&hash), hash, subject, time, ..Default::default() })
         })
         .collect()
+}
+
+/// What a commit list has no room for: who made the commit and when, and
+/// its whole message, the subject first.
+#[derive(Clone, Default)]
+pub struct Details {
+    pub hash: String,
+    pub who: String,
+    pub subject: String,
+    pub body: Vec<String>,
+}
+
+pub fn details(hash: &str) -> Details {
+    let out = git(&["log", "-1", "--date=format:%Y-%m-%d %H:%M", "--format=%an, %ad%n%B", hash]).unwrap_or_default();
+    let mut lines = out.lines().map(str::trim_end);
+    let (who, subject) = (lines.next().unwrap_or("").to_string(), lines.next().unwrap_or("").to_string());
+    // the body, without the empty lines around it
+    let body: Vec<String> = lines.skip_while(|l| l.is_empty()).map(String::from).collect();
+    let end = body.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    Details { hash: hash.to_string(), who, subject, body: body[..end].to_vec() }
+}
+
+/// How many commits a file's history lists.
+/// How many commits a list reads at a time once its end is scrolled to.
+pub const PAGE: usize = 100;
+
+/// `n` commits that changed the file `rel`, also under the names it had
+/// before, or that changed anything in the folder `rel`: the ones after the
+/// newest `skip`.
+pub fn file_log(rel: &str, dir: bool, remote: bool, skip: usize, n: usize) -> Vec<Commit> {
+    let local = unpushed(remote, 2000);
+    let (max, skip) = (format!("-{n}"), format!("--skip={skip}"));
+    // --raw gives the path in each commit and --numstat the lines changed;
+    // --follow goes on past a rename, and git takes it for one file only
+    let mut args = vec!["log", &max, &skip, "--raw", "--numstat", "--format=%x01%H%x09%ct%x09%s"];
+    if !dir {
+        args.push("--follow");
+    }
+    args.extend(["--", rel]);
+    git(&args)
+        .unwrap_or_default()
+        .split('\x01')
+        .filter_map(|c| {
+            let mut lines = c.lines();
+            let mut p = lines.next()?.splitn(3, '\t');
+            let (hash, time, subject) = (p.next()?.to_string(), p.next()?.parse().unwrap_or(0), p.next()?.to_string());
+            let mut c = Commit { unpushed: local.contains(&hash), hash, subject, time, path: rel.to_string(), ..Default::default() };
+            for l in lines {
+                let f: Vec<&str> = l.split('\t').collect();
+                match f[..] {
+                    // ":100644 100644 c8b13a5 1222ed7 R100<tab>old path<tab>path" in the commit that renamed the file
+                    [raw, old, path] if raw.starts_with(':') && !dir => (c.old, c.path) = (Some(old.to_string()), path.to_string()),
+                    [raw, path] if raw.starts_with(':') && !dir => c.path = path.to_string(),
+                    // "12<tab>3<tab>path": lines added and removed; "-" for a binary file
+                    [added, removed, _] if !added.starts_with(':') => {
+                        c.added += added.parse().unwrap_or(0);
+                        c.removed += removed.parse().unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+            Some(c)
+        })
+        .collect()
+}
+
+/// A row for what is not committed yet in `rel`, to head its history. None when nothing is.
+pub fn uncommitted(rel: &str) -> Option<Commit> {
+    let stat = git(&["diff", "HEAD", "--numstat", "--", rel]).unwrap_or_default();
+    let count = |col: usize| stat.lines().filter_map(|l| l.split('\t').nth(col)?.parse::<usize>().ok()).sum();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (!stat.trim().is_empty()).then(|| Commit { subject: "Uncommitted changes".into(), time: now, path: rel.to_string(), added: count(0), removed: count(1), ..Default::default() })
 }
 
 /// A stash in the git pane's list.
