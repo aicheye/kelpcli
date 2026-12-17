@@ -233,6 +233,16 @@ impl Browse {
         self.preview_for = None;
     }
 
+    /// Shows every entry again, with the selection on the same one.
+    pub fn clear_filter(&mut self) {
+        let keep = self.selected().map(|e| e.name.clone());
+        self.filter.clear();
+        self.apply_filter();
+        if let Some(name) = keep {
+            self.select_name(&name);
+        }
+    }
+
     /// Reloads when the folder changed on disk, e.g. a file was added.
     pub fn refresh(&mut self) {
         if mtime(&self.cwd) != self.dir_mtime {
@@ -415,14 +425,24 @@ impl Browse {
         let mut spans = vec![
             Span::styled(if marked { "▌" } else { " " }, Style::new().fg(style::MOD)),
             Span::styled(format!("{icon} "), Style::new().fg(color)),
-            Span::styled(e.name.clone(), name_style),
         ];
+        // the letters the filter matched are bold yellow, as in the palette
+        match filter_match(&e.name, &self.filter).filter(|_| current) {
+            Some((a, b)) => {
+                let part = |from: usize, to: usize| e.name.chars().skip(from).take(to - from).collect::<String>();
+                spans.push(Span::styled(part(0, a), name_style));
+                spans.push(Span::styled(part(a, b), name_style.patch(style::focus()).fg(style::MOD)));
+                spans.push(Span::styled(part(b, usize::MAX), name_style));
+            }
+            None => spans.push(Span::styled(e.name.clone(), name_style)),
+        }
         if e.link {
             spans.push(Span::styled(" →", style::chrome()));
         }
         Line::from(spans).render(r, buf);
         if let Some(&c) = self.git.get(&e.path) {
-            Line::styled(format!("{c} "), Style::new().fg(style::status(c))).right_aligned().render(r, buf);
+            // the style is on the span: a styled line would give its colour to the whole row
+            Line::from(Span::styled(format!("{c} "), Style::new().fg(style::status(c)))).right_aligned().render(r, buf);
         }
     }
 
@@ -529,8 +549,21 @@ impl Browse {
         });
         let size = if e.dir { String::new() } else { human_size(e.size) };
         let marked = if self.marked.is_empty() { String::new() } else { format!("{} selected  ", self.marked.len()) };
-        format!("{marked}{size}  {}  {}/{}", when.unwrap_or_default(), self.sel + 1, self.entries.len())
+        // a filter that was kept with enter stays named here while it hides files
+        let filter = if self.filter.is_empty() { String::new() } else { format!("filter: {}  ", self.filter) };
+        format!("{filter}{marked}{size}  {}  {}/{}", when.unwrap_or_default(), self.sel + 1, self.entries.len())
     }
+}
+
+/// Where the filter text is in `name`, in chars, whatever the case.
+fn filter_match(name: &str, filter: &str) -> Option<(usize, usize)> {
+    let lower = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+    let (name, q) = (lower(name), lower(filter));
+    if q.is_empty() {
+        return None;
+    }
+    let at = name.windows(q.len()).position(|w| w == q)?;
+    Some((at, at + q.len()))
 }
 
 fn text_preview(e: &Entry, hl: &Highlighter) -> Preview {
@@ -541,8 +574,14 @@ fn text_preview(e: &Entry, hl: &Highlighter) -> Preview {
     if bytes.contains(&0) {
         return Preview::Info(format!("Binary file, {}", human_size(e.size)));
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().take(400).collect();
+    // the 128 KiB limit can cut a character in two: those bytes are left out
+    if let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none() {
+            bytes.truncate(e.valid_up_to());
+        }
+    // as the editor reads it: Latin-1 when it is not UTF-8, and no byte-order mark
+    let (text, _) = crate::edit::decode(&bytes);
+    let lines: Vec<&str> = text.strip_prefix('\u{feff}').unwrap_or(&text).lines().take(400).collect();
     let name = e.path.to_string_lossy();
     Preview::Text(hl.lines(&name, &lines).into_iter().map(Line::from).collect())
 }
@@ -577,18 +616,33 @@ fn copy_all(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pastes the clipboard into `dir`. Cut files move; copies get a free name.
-/// Pastes into `dir` and returns the new names.
+/// Pastes the clipboard into `dir` and returns the new names. Cut files
+/// move; copies get a free name.
 pub fn paste(clip: &(Vec<PathBuf>, bool), dir: &Path) -> Result<Vec<String>> {
     let (paths, cut) = clip;
+    // every item is checked before any moves, so a refused paste changes nothing
+    let real = |p: &Path| p.canonicalize().unwrap_or(p.to_path_buf());
+    for p in paths {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if !p.exists() {
+            bail!("{name} is gone, so it cannot be pasted");
+        }
+        // a copy into itself would copy its own copy without end
+        if p.is_dir() && real(dir).starts_with(real(p)) {
+            bail!("{name} cannot be pasted inside itself");
+        }
+        if *cut && p.parent().is_some_and(|d| real(d) == real(dir)) {
+            bail!("{name} is already in this folder");
+        }
+        if *cut && dir.join(&*name).exists() {
+            bail!("{name} already exists here");
+        }
+    }
     let mut names = vec![];
     for p in paths {
         let Some(name) = p.file_name() else { continue };
         if *cut {
             let to = dir.join(name);
-            if to.exists() && to != *p {
-                bail!("{} already exists here", name.to_string_lossy());
-            }
             if std::fs::rename(p, &to).is_err() {
                 // across file systems a move is a copy and a delete
                 copy_all(p, &to)?;
@@ -604,12 +658,14 @@ pub fn paste(clip: &(Vec<PathBuf>, bool), dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Creates a file, or a folder when `name` ends with a slash.
-pub fn create(dir: &Path, name: &str) -> Result<PathBuf> {
+/// Creates a file, or a folder when `name` ends with a slash. Returns it
+/// and the topmost path made for it: the first new folder, or the file.
+pub fn create(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     let path = dir.join(name.trim_end_matches('/'));
     if path.exists() {
         bail!("{name} already exists");
     }
+    let top = path.ancestors().take_while(|a| !a.exists()).last().unwrap_or(&path).to_path_buf();
     if name.ends_with('/') {
         std::fs::create_dir_all(&path)?;
     } else {
@@ -618,14 +674,49 @@ pub fn create(dir: &Path, name: &str) -> Result<PathBuf> {
         }
         std::fs::File::create(&path)?;
     }
-    Ok(path)
+    Ok((path, top))
 }
 
+/// Renames `from`. A name with folders in it ("old/a.txt") moves it there.
 pub fn rename(from: &Path, name: &str) -> Result<PathBuf> {
     let to = from.with_file_name(name);
     if to.exists() {
         bail!("{name} already exists");
     }
+    if let Some(dir) = to.parent().filter(|d| !d.is_dir()) {
+        let dir = dir.strip_prefix(from.parent().unwrap_or(dir)).unwrap_or(dir);
+        bail!("There is no folder {} to move it into. a makes one (end the name with /)", dir.display());
+    }
     std::fs::rename(from, &to)?;
     Ok(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_refuses_a_folder_inside_itself_and_a_move_to_the_same_folder() {
+        let dir = std::env::temp_dir().join(format!("kelp-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(sub.join("inner")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        // copy and cut of a folder into itself or a folder under it
+        for cut in [false, true] {
+            assert!(paste(&(vec![sub.clone()], cut), &sub).is_err());
+            assert!(paste(&(vec![sub.clone()], cut), &sub.join("inner")).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+        // a cut file pasted where it already is
+        assert!(paste(&(vec![dir.join("a.txt")], true), &dir).is_err());
+        // a refused item stops the ones before it from moving
+        assert!(paste(&(vec![dir.join("a.txt"), sub.clone()], true), &sub).is_err());
+        assert!(dir.join("a.txt").exists());
+        // the ordinary cases still work
+        assert_eq!(paste(&(vec![dir.join("a.txt")], false), &dir).unwrap(), ["a copy.txt"]);
+        assert_eq!(paste(&(vec![dir.join("a.txt")], true), &sub).unwrap(), ["a.txt"]);
+        assert!(sub.join("a.txt").exists() && !dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

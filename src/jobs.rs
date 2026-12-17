@@ -7,6 +7,8 @@ pub struct Job {
     /// what the status line shows while it runs, e.g. "Pushing"
     pub label: String,
     rx: Receiver<Result<String, String>>,
+    /// git's output on success says nothing useful, so it is left out
+    quiet: bool,
 }
 
 impl Job {
@@ -34,25 +36,37 @@ impl Job {
             };
             let _ = tx.send(res);
         });
-        Job { label: label.into(), rx }
+        Job { label: label.into(), rx, quiet: false }
+    }
+
+    /// Leaves git's output out of the success message.
+    pub fn quiet(mut self) -> Job {
+        self.quiet = true;
+        self
     }
 
     /// The result, once the command has finished.
     pub fn done(&self) -> Option<Result<String, String>> {
-        self.rx.try_recv().ok()
+        let res = self.rx.try_recv().ok()?;
+        Some(if self.quiet { res.map(|_| String::new()) } else { res })
     }
 }
 
-/// One line from git's output: the first error or hint on failure, the
-/// last line otherwise.
+/// One line from git's output: the first error on failure (else the first
+/// hint), the last line otherwise.
 fn summary(text: &str, failed: bool) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let pick = if failed {
-        lines.iter().find(|l| l.starts_with("error:") || l.starts_with("fatal:") || l.starts_with("CONFLICT") || l.starts_with("hint:"))
-    } else {
-        None
-    };
+    let at = |test: &dyn Fn(&str) -> bool| text.lines().position(|l| test(l.trim()));
+    let last = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, _)| i).last();
+    if failed {
+        let line = crate::git::error_line(text).or(at(&|l| l.starts_with("hint:"))).or(last);
+        return line.map_or(String::new(), |i| crate::git::sentence(text, i));
+    }
+    // git exits 0 when changes it stashed for a pull do not go back cleanly
+    let clash = at(&|l| l.contains("resulted in conflicts"));
+    // a finished rebase says so on its last line; the lines before it name single commits
+    let rebased = at(&|l| l.starts_with("Successfully rebased"));
     // a commit's first line names it: "[main 7b2a7f2] message"
-    let named = if failed { None } else { lines.iter().find(|l| l.starts_with('[')) };
-    pick.or(named).or(lines.last()).map_or(String::new(), |l| l.to_string())
+    let line = clash.or(rebased).or(at(&|l| l.starts_with('['))).or(last).and_then(|i| text.lines().nth(i)).unwrap_or("");
+    // git pads its columns: "f00434e..4e80538  main       -> origin/main"
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

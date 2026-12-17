@@ -1,5 +1,5 @@
 use crate::git::{File, Kind, Section};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use crate::notes::Note;
 use crate::style::{self, Tints};
 use crate::syntax::Highlighter;
@@ -43,12 +43,18 @@ struct NoteRow {
     note: usize,
     part: Part,
     text: String,
+    /// the note's line is not in the diff, so the box names it
+    lost: bool,
 }
 
 pub struct Diff {
     pub files: Vec<File>,
     /// spans[file][hunk][line], None until the hunk is first on screen
     spans: Vec<Vec<Option<Vec<Vec<Span<'static>>>>>>,
+    /// words[file][hunk]: the changed words of each line, None until on screen
+    words: Vec<Vec<Option<Marks>>>,
+    /// columns of code scrolled off to the left
+    pub left: usize,
     tints: Tints,
     pub mode: Mode,
     rows: Vec<Row>,
@@ -60,8 +66,11 @@ pub struct Diff {
     width: u16,
     /// where the old/new columns meet, in thousandths of the width
     split: u16,
-    /// folded files by section and path; reload moves a fold with its file
-    pub folded: HashSet<(Section, String)>,
+    /// folded files by section and path, each with `seen` of its diff then: a
+    /// reload moves a fold with its file, and drops it when the diff changed
+    pub folded: HashMap<(Section, String), u64>,
+    /// conflicted files whose text has no conflict markers left
+    pub unmarked: HashSet<String>,
     /// whether the diff has the keys; the cursor row is bold only then
     pub focused: bool,
     /// the other end of a selection of rows, made with shift+arrows or a drag
@@ -70,6 +79,138 @@ pub struct Diff {
     pub visual: bool,
     /// the row under the mouse and whether on the left column, for the [+] button
     pub hover: Option<(usize, bool)>,
+}
+
+/// What a row shows, in terms that outlast a reload, to find it again.
+pub struct Mark {
+    section: Section,
+    path: String,
+    /// the file's place among the files of its section
+    file_i: usize,
+    /// the hunk's place in the file and the lines it covers, see `stable`
+    hunk: Option<(usize, (u32, u32))>,
+    /// the line: kind, text, number (see `stable`), rows below the hunk header
+    line: Option<(Kind, String, Option<u32>, usize)>,
+    /// a note's id and the row within its box
+    note: Option<(String, usize)>,
+    row: usize,
+    /// rows between the top of the view and this row
+    from_top: usize,
+}
+
+/// The line number that staging leaves alone: the old file's for staged
+/// changes, the new file's otherwise.
+fn stable(section: Section, l: &crate::git::Line) -> Option<u32> {
+    if section == Section::Staged { l.old } else { l.new }
+}
+
+/// The first and last `stable` line numbers of a hunk.
+fn span(section: Section, h: &crate::git::Hunk) -> (u32, u32) {
+    let nums = || h.lines.iter().filter_map(|l| stable(section, l));
+    (nums().min().unwrap_or(0), nums().max().unwrap_or(0))
+}
+
+/// For each line of a hunk, the char ranges of the words that changed.
+type Marks = Vec<Vec<(usize, usize)>>;
+
+/// Which line numbers a cell shows: both in one column, else its side's.
+#[derive(Clone, Copy, PartialEq)]
+enum Col {
+    Both,
+    Old,
+    New,
+}
+
+/// A number that changes when the file's diff does, to tell whether a folded file was read as it is now.
+fn seen(f: &File) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (f.status, f.binary).hash(&mut h);
+    for hunk in &f.hunks {
+        hunk.raw.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The columns a character takes: two for wide ones, four for a tab.
+fn cols(c: char) -> usize {
+    if c == '\t' { 4 } else { unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) }
+}
+
+/// Code split into words, runs of spaces, and single other characters.
+fn tokens(s: &str) -> Vec<&str> {
+    let class = |c: char| if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 };
+    let (mut out, mut start, mut prev) = (vec![], 0, None);
+    for (i, c) in s.char_indices() {
+        let k = class(c);
+        if prev.is_some_and(|p| p != k || k == 0) {
+            out.push(&s[start..i]);
+            start = i;
+        }
+        prev = Some(k);
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// For each line of a hunk, the char ranges that differ from the line it
+/// replaced or was replaced by. Lines with under a third in common get none.
+fn word_marks(hunk: &crate::git::Hunk) -> Marks {
+    use similar::DiffOp;
+    let n = hunk.lines.len();
+    let mut out = vec![vec![]; n];
+    let mut i = 0;
+    while i < n {
+        // the k-th removed line of a run pairs with the k-th added one after it
+        let dels: Vec<usize> = (i..n).take_while(|&j| hunk.lines[j].kind == Kind::Del).collect();
+        i += dels.len();
+        let adds: Vec<usize> = (i..n).take_while(|&j| hunk.lines[j].kind == Kind::Add).collect();
+        i += adds.len().max(usize::from(dels.is_empty()));
+        for (&d, &a) in dels.iter().zip(&adds) {
+            // tabs are four columns, as the highlighter draws them
+            let (old, new) = (hunk.lines[d].text.replace('\t', "    "), hunk.lines[a].text.replace('\t', "    "));
+            if old.len().max(new.len()) > 5000 {
+                // too long to compare word by word: mark what lies between the common start and end
+                let (x, y): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+                let pre = x.iter().zip(&y).take_while(|(p, q)| p == q).count();
+                let post = x[pre..].iter().rev().zip(y[pre..].iter().rev()).take_while(|(p, q)| p == q).count();
+                if (pre + post) * 3 >= x.len().max(y.len()) {
+                    out[d] = vec![(pre, x.len() - post)];
+                    out[a] = vec![(pre, y.len() - post)];
+                }
+                continue;
+            }
+            let (x, y) = (tokens(&old), tokens(&new));
+            let starts = |t: &[&str]| -> Vec<usize> {
+                let mut at = vec![0];
+                at.extend(t.iter().scan(0, |n, s| {
+                    *n += s.chars().count();
+                    Some(*n)
+                }));
+                at
+            };
+            let (xs, ys) = (starts(&x), starts(&y));
+            let (mut same, mut dm, mut am) = (0, vec![], vec![]);
+            for op in similar::capture_diff_slices(similar::Algorithm::Myers, &x, &y) {
+                match op {
+                    DiffOp::Equal { old_index, len, .. } => same += xs[old_index + len] - xs[old_index],
+                    DiffOp::Delete { old_index, old_len, .. } => dm.push((xs[old_index], xs[old_index + old_len])),
+                    DiffOp::Insert { new_index, new_len, .. } => am.push((ys[new_index], ys[new_index + new_len])),
+                    DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                        dm.push((xs[old_index], xs[old_index + old_len]));
+                        am.push((ys[new_index], ys[new_index + new_len]));
+                    }
+                }
+            }
+            if same * 3 >= old.chars().count().max(new.chars().count()) {
+                out[d] = dm;
+                out[a] = am;
+            }
+        }
+    }
+    out
 }
 
 /// What the cursor is on, for the hints and the right-click menu.
@@ -85,7 +226,8 @@ impl Diff {
     pub fn new(files: Vec<File>, tints: Tints) -> Self {
         // filled in by `highlight` for the hunks on screen
         let spans = files.iter().map(|f| vec![None; f.hunks.len()]).collect();
-        let mut d = Diff { files, spans, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, split: 500, folded: HashSet::new(), focused: true, anchor: None, visual: false, hover: None };
+        let words = files.iter().map(|f| vec![None; f.hunks.len()]).collect();
+        let mut d = Diff { files, spans, words, left: 0, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, split: 500, folded: HashMap::new(), unmarked: HashSet::new(), focused: true, anchor: None, visual: false, hover: None };
         d.build_rows();
         d
     }
@@ -115,6 +257,7 @@ impl Diff {
                         }
                     }
                 }
+                self.words[f][h] = Some(word_marks(hunk));
             } else {
                 out = hunk.lines.iter().map(|l| vec![Span::raw(l.text.clone())]).collect();
             }
@@ -135,15 +278,20 @@ impl Diff {
     }
 
     pub fn set_notes(&mut self, notes: Vec<Note>) {
+        let (cursor, anchor) = (self.mark(self.cursor), self.anchor.and_then(|a| self.mark(a)));
         self.notes = notes;
         self.build_rows();
+        self.anchor = anchor.map(|a| self.find(&a));
+        if let Some(c) = cursor {
+            self.restore(&c);
+        }
     }
 
     /// Notes wrap to the view width, so a new width rebuilds the rows.
     pub fn set_width(&mut self, w: u16) {
         if w != self.width {
             self.width = w;
-            self.build_rows();
+            self.rebuild();
         }
     }
 
@@ -151,8 +299,12 @@ impl Diff {
     pub fn set_split(&mut self, split: u16) {
         if split != self.split {
             self.split = split;
-            self.build_rows();
+            self.rebuild();
         }
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
     }
 
     /// The width of the old column in two-column mode.
@@ -161,7 +313,7 @@ impl Diff {
     }
 
     /// Adds the rows of every thread anchored at `side`:`line` of `path`.
-    fn push_notes(&mut self, rows: &mut Vec<Row>, path: &str, at: &[(&str, u32)]) {
+    fn push_notes(&mut self, rows: &mut Vec<Row>, path: &str, at: &[(&str, u32)], lost: bool) {
         let starts: Vec<usize> = (0..self.notes.len())
             .filter(|&i| {
                 let n = &self.notes[i];
@@ -177,7 +329,7 @@ impl Diff {
                 let (_, w) = self.note_box(i);
                 let mut push = |part, text: String| {
                     rows.push(Row::Note(self.note_rows.len()));
-                    self.note_rows.push(NoteRow { note: i, part, text });
+                    self.note_rows.push(NoteRow { note: i, part, text, lost });
                 };
                 push(Part::Top, String::new());
                 for text in textwrap::wrap(&self.notes[i].body, (w as usize).saturating_sub(4).max(1)) {
@@ -224,26 +376,30 @@ impl Diff {
                 rows.push(Row::Section(f.section, n));
             }
             rows.push(Row::File(fi));
-            if self.folded.contains(&(f.section, f.path.clone())) {
+            if self.folded.contains_key(&(f.section, f.path.clone())) {
                 continue;
             }
             if f.hunks.is_empty() {
                 rows.push(Row::Message(fi));
             }
-            // notes whose line is no longer in the diff go under the file name
-            let shown = |n: &Note| {
-                f.hunks.iter().flat_map(|h| &h.lines).any(|l| {
+            // notes whose line is in no hunk go under the file name, once: a
+            // file both staged and changed has them under its second name
+            let shown = |g: &File, n: &Note| {
+                g.hunks.iter().flat_map(|h| &h.lines).any(|l| {
                     (n.side == "new" && l.new == Some(n.line)) || (n.side == "old" && l.old == Some(n.line) && l.kind == Kind::Del)
                 })
             };
+            let last_entry = !files[fi + 1..].iter().any(|g| g.path == f.path);
             let lost: Vec<(String, u32)> = self
                 .notes
                 .iter()
-                .filter(|n| n.parent.is_none() && n.file == f.path && !shown(n))
+                .filter(|n| n.parent.is_none() && n.file == f.path && last_entry && !files.iter().any(|g| g.path == f.path && shown(g, n)))
                 .map(|n| (n.side.clone(), n.line))
                 .collect();
-            for (side, line) in lost {
-                self.push_notes(&mut rows, &f.path, &[(side.as_str(), line)]);
+            // one call: two notes on the same line are each listed once
+            if !lost.is_empty() {
+                let at: Vec<(&str, u32)> = lost.iter().map(|(s, l)| (s.as_str(), *l)).collect();
+                self.push_notes(&mut rows, &f.path, &at, true);
             }
             for (hi, h) in f.hunks.iter().enumerate() {
                 rows.push(Row::Hunk(fi, hi));
@@ -260,7 +416,7 @@ impl Diff {
                 if self.shown() == Mode::Unified {
                     for (li, l) in h.lines.iter().enumerate() {
                         rows.push(Row::Line(fi, hi, li));
-                        self.push_notes(&mut rows, &f.path, &anchor(l));
+                        self.push_notes(&mut rows, &f.path, &anchor(l), false);
                     }
                     continue;
                 }
@@ -269,7 +425,7 @@ impl Diff {
                 while i < h.lines.len() {
                     if h.lines[i].kind == Kind::Ctx {
                         rows.push(Row::Pair(fi, hi, Some(i), Some(i)));
-                        self.push_notes(&mut rows, &f.path, &anchor(&h.lines[i]));
+                        self.push_notes(&mut rows, &f.path, &anchor(&h.lines[i]), false);
                         i += 1;
                         continue;
                     }
@@ -284,7 +440,7 @@ impl Diff {
                         for x in [a, b].into_iter().flatten() {
                             at.extend(anchor(&h.lines[x]));
                         }
-                        self.push_notes(&mut rows, &f.path, &at);
+                        self.push_notes(&mut rows, &f.path, &at, false);
                     }
                 }
             }
@@ -292,6 +448,107 @@ impl Diff {
         self.files = files;
         self.rows = rows;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Describes row `i` so `find` can locate it after the rows are rebuilt.
+    pub fn mark(&self, i: usize) -> Option<Mark> {
+        let row = *self.rows.get(i)?;
+        let note = match row {
+            Row::Note(k) => {
+                let n = self.note_rows[k].note;
+                let same = |j: &usize| matches!(self.rows[*j], Row::Note(x) if self.note_rows[x].note == n);
+                let first = (0..=i).rev().take_while(same).last()?;
+                Some((self.notes[n].id.clone(), i - first))
+            }
+            _ => None,
+        };
+        // a gap or heading belongs to the file below it, other rows to the one above
+        let (f, h) = match row {
+            Row::Gap | Row::Section(..) => self.rows[i..].iter().find_map(|r| match *r {
+                Row::File(f) => Some((f, None)),
+                _ => None,
+            })?,
+            _ => self.rows[..=i].iter().rev().find_map(|r| match *r {
+                Row::File(f) | Row::Message(f) => Some((f, None)),
+                Row::Hunk(f, h) | Row::Line(f, h, _) | Row::Pair(f, h, ..) => Some((f, Some(h))),
+                _ => None,
+            })?,
+        };
+        let file = &self.files[f];
+        let sec = file.section;
+        let head = h.and_then(|h| self.rows[..=i].iter().rposition(|r| matches!(r, Row::Hunk(a, b) if (*a, *b) == (f, h))));
+        // a note stands for the line it is on: when the note is deleted, the cursor goes there
+        let at = (0..=i).rev().find(|&j| !matches!(self.rows[j], Row::Note(_))).unwrap_or(i);
+        let line = match (self.rows[at], h) {
+            (Row::Line(_, _, l), Some(h)) => Some(&file.hunks[h].lines[l]),
+            (Row::Pair(_, _, a, b), Some(h)) => {
+                let both = [b, a].into_iter().flatten().map(|x| &file.hunks[h].lines[x]);
+                both.clone().find(|l| stable(sec, l).is_some()).or(both.clone().next())
+            }
+            _ => None,
+        };
+        Some(Mark {
+            section: sec,
+            path: file.path.clone(),
+            file_i: self.files[..f].iter().filter(|g| g.section == sec).count(),
+            hunk: h.map(|h| (h, span(sec, &file.hunks[h]))),
+            line: line.map(|l| (l.kind, l.text.clone(), stable(sec, l), at - head.unwrap_or(at))),
+            note,
+            row: i,
+            from_top: i.saturating_sub(self.scroll),
+        })
+    }
+
+    /// The row `m` describes: the same line, else its hunk, else the hunk
+    /// or file now in its place (the next one after a stage).
+    pub fn find(&self, m: &Mark) -> usize {
+        let last = self.rows.len().saturating_sub(1);
+        if let Some((id, off)) = &m.note {
+            let is = |r: &Row| matches!(r, Row::Note(k) if self.notes[self.note_rows[*k].note].id == *id);
+            if let Some(first) = self.rows.iter().position(is) {
+                let n = self.rows[first..].iter().take_while(|r| is(r)).count();
+                return first + (*off).min(n - 1);
+            }
+        }
+        let mine: Vec<usize> = (0..self.files.len()).filter(|&f| self.files[f].section == m.section).collect();
+        let same = mine.iter().copied().find(|&f| self.files[f].path == m.path);
+        let Some(f) = same.or_else(|| mine.get(m.file_i.min(mine.len().saturating_sub(1))).copied()) else { return m.row.min(last) };
+        let file_row = self.rows.iter().position(|r| matches!(r, Row::File(x) if *x == f)).unwrap_or(m.row.min(last));
+        let hunks = &self.files[f].hunks;
+        let (Some((hi, was)), true) = (m.hunk, same.is_some() && !hunks.is_empty() && !self.is_folded(f)) else { return file_row };
+        let overlap = (0..hunks.len()).find(|&h| {
+            let now = span(m.section, &hunks[h]);
+            now.0 <= was.1 && was.0 <= now.1
+        });
+        let h = overlap.unwrap_or(hi.min(hunks.len() - 1));
+        let Some(head) = self.rows.iter().position(|r| matches!(r, Row::Hunk(a, b) if (*a, *b) == (f, h))) else { return file_row };
+        let (Some((kind, text, num, off)), Some(_)) = (&m.line, overlap) else { return head };
+        let end = (head + 1..self.rows.len()).find(|&i| !matches!(self.rows[i], Row::Line(..) | Row::Pair(..) | Row::Note(_))).unwrap_or(self.rows.len());
+        let has = |i: usize, test: &dyn Fn(&crate::git::Line) -> bool| match self.rows[i] {
+            Row::Line(_, _, l) => test(&hunks[h].lines[l]),
+            Row::Pair(_, _, a, b) => [a, b].into_iter().flatten().any(|x| test(&hunks[h].lines[x])),
+            _ => false,
+        };
+        let by_num = (head + 1..end).find(|&i| has(i, &|l| num.is_some() && stable(m.section, l) == *num && l.text == *text));
+        let by_text = || (head + 1..end).filter(|&i| has(i, &|l| l.kind == *kind && l.text == *text)).min_by_key(|&i| (i - head).abs_diff(*off));
+        by_num.or_else(by_text).unwrap_or((head + off).min(end - 1))
+    }
+
+    /// Puts the cursor on the row `m` describes, at the same height in the view.
+    pub fn restore(&mut self, m: &Mark) {
+        self.cursor = self.find(m);
+        self.scroll = self.cursor.saturating_sub(m.from_top).min(self.rows.len().saturating_sub(self.height));
+        self.move_cursor(0);
+    }
+
+    /// Rebuilds the rows and keeps the cursor and selection on what they were on.
+    fn rebuild(&mut self) {
+        let (cursor, anchor) = (self.mark(self.cursor), self.anchor.and_then(|a| self.mark(a)));
+        self.build_rows();
+        self.anchor = anchor.map(|a| self.find(&a));
+        if let Some(c) = cursor {
+            self.restore(&c);
+        }
     }
 
     /// Where a note on the cursor row goes: (file, side, line). `left` picks
@@ -344,6 +601,21 @@ impl Diff {
                 Row::Gap | Row::Note(_) | Row::Section(..) => None,
             })
             .unwrap_or(0)
+    }
+
+    /// Puts the cursor on the note with this id, unfolding its file.
+    /// Returns false when the diff does not show the note.
+    pub fn goto_note(&mut self, id: &str) -> bool {
+        let Some(path) = self.notes.iter().find(|n| n.id == id).map(|n| n.file.clone()) else { return false };
+        if self.folded.keys().any(|(_, p)| *p == path) {
+            self.folded.retain(|(_, p), _| *p != path);
+            self.build_rows();
+        }
+        let Some(i) = self.rows.iter().position(|r| matches!(r, Row::Note(k) if self.notes[self.note_rows[*k].note].id == id)) else { return false };
+        self.cursor = i;
+        self.scroll = i.saturating_sub(self.height / 3).min(self.rows.len().saturating_sub(self.height));
+        self.move_cursor(0);
+        true
     }
 
     pub fn goto_file(&mut self, file: usize) {
@@ -422,14 +694,14 @@ impl Diff {
     }
 
     pub fn is_folded(&self, f: usize) -> bool {
-        self.folded.contains(&(self.files[f].section, self.files[f].path.clone()))
+        self.folded.contains_key(&(self.files[f].section, self.files[f].path.clone()))
     }
 
     /// Folds or unfolds file `f` and puts the cursor on its name.
     pub fn fold(&mut self, f: usize, fold: bool) {
         let key = (self.files[f].section, self.files[f].path.clone());
         if fold {
-            self.folded.insert(key);
+            self.folded.insert(key, seen(&self.files[f]));
         } else {
             self.folded.remove(&key);
         }
@@ -450,7 +722,7 @@ impl Diff {
     /// Folds every file, or unfolds every file when all are folded.
     pub fn fold_all(&mut self) {
         let all = (0..self.files.len()).all(|f| self.is_folded(f));
-        self.folded = if all { HashSet::new() } else { self.files.iter().map(|f| (f.section, f.path.clone())).collect() };
+        self.folded = if all { HashMap::new() } else { self.files.iter().map(|f| ((f.section, f.path.clone()), seen(f))).collect() };
         self.build_rows();
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.move_cursor(0);
@@ -489,9 +761,11 @@ impl Diff {
             _ => ("", style::chrome()),
         };
         let chevron = if self.is_folded(f) { "▸ " } else { "▾ " };
+        let from = file.renamed_from().map_or(String::new(), |old| format!("{old} → "));
         Line::from(vec![
             Span::styled(chevron, style::chrome()),
             status,
+            Span::styled(from, style::chrome().patch(st)),
             Span::styled(file.path.clone(), st),
             Span::styled(label, label_style),
         ])
@@ -527,7 +801,14 @@ impl Diff {
                     (false, true) => format!("{} reply", n.author),
                 };
                 let mark = if active { "● " } else { "" };
-                let title = format!(" {mark}{who} ");
+                // a note outside the hunks says which line it is on
+                let place = match (nr.lost && n.parent.is_none(), n.side.as_str()) {
+                    (false, _) => String::new(),
+                    (true, "old") => format!(" on old line {}", n.line),
+                    (true, _) => format!(" on line {}", n.line),
+                };
+                let stale = if n.stale && n.parent.is_none() { ", line changed since" } else { "" };
+                let title = format!(" {mark}{who}{place}{stale} ");
                 let fill = inner.saturating_sub(title.chars().count() + 1);
                 vec![Span::styled("┌─", border), Span::styled(title, style::focus()), Span::styled(format!("{}┐", "─".repeat(fill)), border)]
             }
@@ -549,8 +830,40 @@ impl Diff {
         Line::from(spans).render(Rect { x, width: w as u16, ..r }, buf);
     }
 
-    /// Paints one side of a line: rail, number, sign, code.
-    fn cell(&self, buf: &mut Buffer, area: Rect, (f, h, l): (usize, usize, Option<usize>), unified: bool, sel: bool) {
+    /// How far a row's code shifts left so its first changed word shows,
+    /// when that word starts past the `room` columns the code has.
+    fn reveal(&self, f: usize, h: usize, lines: [Option<usize>; 2], room: usize) -> usize {
+        if self.left > 0 {
+            return self.left;
+        }
+        let Some(Some(marks)) = self.words[f].get(h) else { return 0 };
+        // the column of a line's first changed character
+        let column = |l: usize| {
+            let at = marks.get(l)?.first()?.0;
+            // the marks count characters with each tab as four spaces
+            Some(self.files[f].hunks[h].lines[l].text.replace('\t', "    ").chars().take(at).map(cols).sum::<usize>())
+        };
+        let first = lines.into_iter().flatten().filter_map(column).min();
+        match first {
+            Some(c) if c + 4 > room => c.saturating_sub(room / 4),
+            _ => 0,
+        }
+    }
+
+    /// The columns code gets in a cell `width` wide, after rail, numbers and sign.
+    fn code_room(&self, width: u16, col: Col) -> usize {
+        let nums = if col == Col::Both { 2 * self.numw() + 2 } else { self.numw() + 1 };
+        (width as usize).saturating_sub(nums + 3)
+    }
+
+    /// The longest line of code, in columns, to stop scrolling right past it.
+    pub fn longest(&self) -> usize {
+        self.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.text.chars().map(cols).sum()).max().unwrap_or(0)
+    }
+
+    /// Paints one side of a line: rail, number, sign, code. `shift` columns
+    /// of the code are off to the left.
+    fn cell(&self, buf: &mut Buffer, area: Rect, (f, h, l): (usize, usize, Option<usize>), col: Col, sel: bool, shift: usize) {
         let Some(li) = l else {
             if sel {
                 buf.set_style(area, Style::new().bg(style::SEL));
@@ -571,10 +884,10 @@ impl Diff {
         buf.set_style(area, row_style);
         let w = self.numw();
         let num = |n: Option<u32>| n.map_or(" ".repeat(w), |n| format!("{n:>w$}"));
-        let gutter = if unified {
-            format!("{} {} ", num(line.old), num(line.new))
-        } else {
-            format!("{} ", num(if line.kind == Kind::Del { line.old } else { line.new }))
+        let gutter = match col {
+            Col::Both => format!("{} {} ", num(line.old), num(line.new)),
+            Col::Old => format!("{} ", num(line.old)),
+            Col::New => format!("{} ", num(line.new)),
         };
         let sign_style = match line.kind {
             Kind::Add => Style::new().fg(style::ADD),
@@ -586,10 +899,46 @@ impl Diff {
             Span::styled(gutter, style::chrome()),
             Span::styled(format!("{sign} "), sign_style),
         ];
-        match &self.spans[f][h] {
-            Some(hunk) => spans.extend(hunk[li].iter().cloned()),
-            None => spans.push(Span::raw(line.text.clone())),
+        let code = match &self.spans[f][h] {
+            Some(hunk) => hunk[li].clone(),
+            None => vec![Span::raw(line.text.clone())],
+        };
+        // the words that changed get a stronger tint
+        let strong = if line.kind == Kind::Add { self.tints.add_strong } else { self.tints.del_strong };
+        let marks: &[(usize, usize)] = self.words[f][h].as_ref().and_then(|m| m.get(li)).map_or(&[], |m| m.as_slice());
+        // the part that fits, counted in columns: wide characters take two.
+        // Only that part is collected, since a line can be megabytes long.
+        let room = self.code_room(area.width, col);
+        let (mut skipped, mut used, mut more) = (0, 0, false);
+        let mut shown: Vec<(char, Style)> = vec![];
+        for (i, (c, st)) in code.iter().flat_map(|s| s.content.chars().map(move |c| (c, s.style))).enumerate() {
+            let w = cols(c);
+            if skipped < shift {
+                skipped += w;
+            } else if used + w > room {
+                more = true;
+                break;
+            } else {
+                used += w;
+                shown.push((c, if marks.iter().any(|&(a, b)| a <= i && i < b) { st.bg(strong) } else { st }));
+            }
         }
+        // a … marks code cut off at either end
+        if let (true, Some(c)) = (shift > 0, shown.first_mut()) {
+            *c = ('…', style::chrome());
+        }
+        if let (true, Some(c)) = (more, shown.last_mut()) {
+            *c = ('…', style::chrome());
+        }
+        // runs of one style become one span again
+        let mut code: Vec<Span> = vec![];
+        for (c, st) in shown {
+            match code.last_mut() {
+                Some(last) if last.style == st => last.content.to_mut().push(c),
+                _ => code.push(Span::styled(c.to_string(), st)),
+            }
+        }
+        spans.extend(code);
         Line::from(spans).style(row_style).render(area, buf);
     }
 }
@@ -642,8 +991,15 @@ impl Diff {
                 Row::Message(f) => {
                     let file = &self.files[f];
                     let text = match (file.status, file.binary) {
+                        ('U', _) if file.section == Section::Commit => "Changed on both sides of a merge; the combined diff is not shown",
+                        ('U', _) if self.unmarked.contains(&file.path) => "No conflict markers are left in the file: mark it resolved (s)",
                         ('U', _) => "Conflict: fix it in your editor (e), then mark it resolved (s)",
                         (_, true) => "Binary file, not shown",
+                        ('?', _) if file.path.ends_with('/') => "A folder with its own git repository: its files are not shown here",
+                        ('?' | 'A', _) => "An empty file",
+                        ('D', _) => "An empty file, removed",
+                        // lines changed, and none of them shows: whitespace is hidden
+                        _ if file.added + file.removed > 0 => "Only spaces or tabs changed here",
                         _ => "No changes to show, only a mode or name change",
                     };
                     if sel {
@@ -660,13 +1016,18 @@ impl Diff {
                     let text = self.files[f].hunks[h].header.clone();
                     Line::from(vec![Span::styled("▌", style::chrome()), Span::styled(text, style::chrome())]).render(r, buf);
                 }
-                Row::Line(f, h, l) => self.cell(buf, r, (f, h, Some(l)), true, sel),
+                Row::Line(f, h, l) => {
+                    let shift = self.reveal(f, h, [Some(l), None], self.code_room(r.width, Col::Both));
+                    self.cell(buf, r, (f, h, Some(l)), Col::Both, sel, shift)
+                }
                 Row::Pair(f, h, a, b) => {
                     let half = self.half().min(r.width);
                     let left = Rect { width: half, ..r };
                     let right = Rect { x: r.x + half, width: r.width - half, ..r };
-                    self.cell(buf, left, (f, h, a), false, sel);
-                    self.cell(buf, right, (f, h, b), false, sel);
+                    // both sides shift alike, so the changed words line up
+                    let shift = self.reveal(f, h, [a, b], self.code_room(left.width.min(right.width), Col::Old));
+                    self.cell(buf, left, (f, h, a), Col::Old, sel, shift);
+                    self.cell(buf, right, (f, h, b), Col::New, sel, shift);
                 }
             }
             // a button that adds a note on this line, as in hunk
@@ -686,20 +1047,22 @@ impl Diff {
 
 impl Diff {
     /// Keeps folds from before a reload. A file that moved section, such as
-    /// one just staged, keeps its fold in the new section.
-    pub fn keep_folds(&mut self, old: HashSet<(Section, String)>) {
-        let here: HashSet<(Section, String)> = self.files.iter().map(|f| (f.section, f.path.clone())).collect();
-        self.folded = old
-            .into_iter()
-            .map(|(sec, path)| {
-                if here.contains(&(sec, path.clone())) {
-                    return (sec, path);
-                }
-                let moved = self.files.iter().find(|f| f.path == path).map_or(sec, |f| f.section);
-                (moved, path)
-            })
-            .collect();
+    /// one just staged, keeps its fold in the new section. A file whose diff
+    /// changed opens again: returns the paths of those.
+    pub fn keep_folds(&mut self, old: HashMap<(Section, String), u64>) -> Vec<String> {
+        let mut changed = vec![];
+        self.folded = HashMap::new();
+        for ((sec, path), was) in old {
+            let same = self.files.iter().find(|f| f.section == sec && f.path == path);
+            let Some(f) = same.or_else(|| self.files.iter().find(|f| f.path == path)) else { continue };
+            if seen(f) == was {
+                self.folded.insert((f.section, path), was);
+            } else if !changed.contains(&path) {
+                changed.push(path);
+            }
+        }
         self.build_rows();
+        changed
     }
 }
 
@@ -837,5 +1200,84 @@ impl Diff {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO: &str = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-let x = 1;\n+let x = 2;\n three\n@@ -10,3 +10,3 @@\n ten\n-eleven\n+ELEVEN\n twelve\n";
+
+    fn diff(text: &str) -> Diff {
+        let c = ratatui::style::Color::Reset;
+        let mut d = Diff::new(crate::git::parse(text, Section::Changes), Tints { add: c, del: c, add_strong: c, del_strong: c, dark: true });
+        d.height = 30;
+        d
+    }
+
+    #[test]
+    fn cursor_takes_the_next_hunk_when_its_hunk_is_staged() {
+        let d = diff(TWO);
+        let on_change = d.rows.iter().position(|r| matches!(r, Row::Line(0, 0, 1))).unwrap();
+        let mark = d.mark(on_change).unwrap();
+        // staging the first hunk leaves only the second in this section
+        let rest = format!("{}@@ -10,3 +10,3 @@\n ten\n-eleven\n+ELEVEN\n twelve\n", TWO.split("@@ -1,3").next().unwrap());
+        let mut after = diff(&rest);
+        after.restore(&mark);
+        assert!(matches!(after.rows[after.cursor], Row::Hunk(0, 0)));
+    }
+
+    #[test]
+    fn cursor_stays_on_its_line_when_rows_are_added_above() {
+        let d = diff(TWO);
+        let line = d.rows.iter().position(|r| matches!(r, Row::Line(0, 1, 2))).unwrap();
+        let mark = d.mark(line).unwrap();
+        let mut after = diff(TWO);
+        let note = Note { id: "n1".into(), file: "a.txt".into(), side: "new".into(), line: 1, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false };
+        after.set_notes(vec![note]);
+        after.restore(&mark);
+        assert!(matches!(after.rows[after.cursor], Row::Line(0, 1, 2)));
+        assert_eq!(after.cursor, line + 3);
+    }
+
+    #[test]
+    fn notes_that_go_or_lose_their_line() {
+        let note = |id: &str, line| Note { id: id.into(), file: "a.txt".into(), side: "new".into(), line, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false };
+        // the cursor is on a note under "+ELEVEN"; the note is deleted: the cursor takes that line
+        let mut d = diff(TWO);
+        d.set_notes(vec![note("n1", 11)]);
+        let on_note = d.rows.iter().position(|r| matches!(r, Row::Note(_))).unwrap();
+        let mark = d.mark(on_note + 1).unwrap();
+        let mut after = diff(TWO);
+        after.restore(&mark);
+        assert!(matches!(after.rows[after.cursor], Row::Line(0, 1, 2)));
+        // two notes on a line that is in no hunk are each listed once
+        let mut d = diff(TWO);
+        d.set_notes(vec![note("n1", 50), note("n2", 50)]);
+        assert_eq!(d.note_rows.iter().filter(|r| matches!(r.part, Part::Top)).count(), 2);
+    }
+
+    #[test]
+    fn a_folded_file_opens_again_when_its_diff_changes() {
+        let mut d = diff(TWO);
+        d.fold(0, true);
+        // the same diff after a reload: still folded
+        let mut same = diff(TWO);
+        assert!(same.keep_folds(d.folded.clone()).is_empty());
+        assert!(same.is_folded(0));
+        // one more changed line: open again, and named
+        let mut changed = diff(&TWO.replace(" twelve", "+TWELVE"));
+        assert_eq!(changed.keep_folds(d.folded.clone()), ["a.txt"]);
+        assert!(!changed.is_folded(0));
+    }
+
+    #[test]
+    fn changed_words_are_marked_when_lines_are_alike() {
+        let files = crate::git::parse(TWO, Section::Changes);
+        // "let x = 1;" became "let x = 2;": only the digit
+        assert_eq!(word_marks(&files[0].hunks[0]), vec![vec![], vec![(8, 9)], vec![(8, 9)], vec![]]);
+        // "eleven" and "ELEVEN" share nothing, so the whole lines count as changed
+        assert!(word_marks(&files[0].hunks[1]).iter().all(|m| m.is_empty()));
     }
 }

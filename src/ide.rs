@@ -63,16 +63,41 @@ fn saved() -> (PathBuf, Value) {
 fn listen(root: &str) -> Option<(TcpListener, String)> {
     let (path, mut all) = saved();
     let old = &all[root];
-    if let (Some(port), Some(tk)) = (old["port"].as_u64(), old["token"].as_str())
-        && let Ok(l) = TcpListener::bind(("127.0.0.1", port as u16)) {
-            return Some((l, tk.to_string()));
+    // whether the kelp that holds this folder's saved port still runs
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let holder_alive = || {
+        old["port"].as_u64().is_some_and(|port| {
+            let lock = std::fs::read_to_string(home.join(format!(".claude/ide/{port}.lock"))).ok();
+            let v: Value = lock.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            v["ideName"] == "kelp" && alive(v["pid"].as_u64().unwrap_or(0))
+        })
+    };
+    if let (Some(port), Some(tk)) = (old["port"].as_u64(), old["token"].as_str()) {
+        // on a restart the kelp before this one may still be closing: it frees
+        // the port within about 100 ms, so try for up to 350 ms while it runs
+        let mut seen_gone = false;
+        for _ in 0..8 {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", port as u16)) {
+                return Some((l, tk.to_string()));
+            }
+            let gone = !holder_alive();
+            if gone && seen_gone {
+                break;
+            }
+            seen_gone = gone;
+            std::thread::sleep(Duration::from_millis(50));
         }
-    // first start here, or the old port is taken by another program
+    }
+    // first start here, or the old port is taken
     let l = TcpListener::bind("127.0.0.1:0").ok()?;
     let tk = token();
-    all[root] = json!({"port": l.local_addr().ok()?.port(), "token": tk});
-    let _ = std::fs::create_dir_all(path.parent()?);
-    let _ = std::fs::write(&path, all.to_string());
+    // another kelp window on this folder keeps its saved port: this window's is not saved over it
+    let other_window = holder_alive();
+    if !other_window {
+        all[root] = json!({"port": l.local_addr().ok()?.port(), "token": tk});
+        let _ = std::fs::create_dir_all(path.parent()?);
+        let _ = std::fs::write(&path, all.to_string());
+    }
     Some((l, tk))
 }
 
@@ -95,7 +120,7 @@ impl Ide {
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let Ok(v) = std::fs::read_to_string(f.path()).map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default()) else { continue };
             let pid = v["pid"].as_u64().unwrap_or(0);
-            if v["ideName"] == "kelp" && !PathBuf::from(format!("/proc/{pid}")).exists() {
+            if v["ideName"] == "kelp" && !alive(pid) {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -132,6 +157,10 @@ impl Ide {
         sh.clients.retain(|c| c.send(note.clone()).is_ok());
     }
 
+    pub fn lock_path(&self) -> PathBuf {
+        self.lock.clone()
+    }
+
     pub fn clients(&self) -> usize {
         self.shared.lock().unwrap().clients.len()
     }
@@ -143,11 +172,37 @@ impl Drop for Ide {
     }
 }
 
+/// Whether process `pid` runs. Linux lists it in /proc; elsewhere `kill -0`
+/// asks without sending a signal.
+fn alive(pid: u64) -> bool {
+    if std::path::Path::new("/proc/self").exists() {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A file URL for a path, with spaces and other special bytes as %XX.
+fn file_url(path: &str) -> String {
+    let mut url = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            url.push(b as char);
+        } else {
+            url += &format!("%{b:02X}");
+        }
+    }
+    url
+}
+
 fn selection_json(s: &Selection) -> Value {
     json!({
         "text": s.text,
         "filePath": s.path,
-        "fileUrl": format!("file://{}", s.path),
+        "fileUrl": file_url(&s.path),
         "selection": {
             "start": {"line": s.start.0, "character": s.start.1},
             "end": {"line": s.end.0, "character": s.end.1},
@@ -298,14 +353,14 @@ fn handle_inner(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> O
                         .iter()
                         .map(|(p, dirty)| {
                             let label = p.rsplit('/').next().unwrap_or(p);
-                            json!({"uri": format!("file://{p}"), "isActive": true, "label": label, "languageId": "", "isDirty": dirty})
+                            json!({"uri": file_url(p), "isActive": true, "label": label, "languageId": "", "isDirty": dirty})
                         })
                         .collect();
                     text(json!({"tabs": tabs}))
                 }
                 "getWorkspaceFolders" => {
                     let name = s.root.rsplit('/').next().unwrap_or("");
-                    text(json!({"success": true, "folders": [{"name": name, "uri": format!("file://{}", s.root), "path": s.root}], "rootPath": s.root}))
+                    text(json!({"success": true, "folders": [{"name": name, "uri": file_url(&s.root), "path": s.root}], "rootPath": s.root}))
                 }
                 "getDiagnostics" => text(json!([])),
                 "checkDocumentDirty" => {
@@ -318,6 +373,11 @@ fn handle_inner(msg: &str, sh: &Arc<Mutex<Shared>>, cmds: &Sender<Command>) -> O
                 "openFile" => {
                     let p = args["filePath"].as_str().unwrap_or("");
                     let path = if p.starts_with('/') { PathBuf::from(p) } else { PathBuf::from(&s.root).join(p) };
+                    // without this the editor shows an empty new file and the agent is told it opened
+                    if !path.is_file() {
+                        let content = json!([{"type": "text", "text": format!("No file at {}", path.display())}]);
+                        return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": content, "isError": true}}).to_string());
+                    }
                     // startText picks the line to open at
                     let line = args["startText"]
                         .as_str()

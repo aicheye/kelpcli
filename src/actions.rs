@@ -52,6 +52,8 @@ pub enum Act {
     DeleteRemoteBranch(String),
     /// switch, carrying uncommitted changes through a stash
     SwitchCarry(String),
+    /// pull, carrying uncommitted changes through a stash
+    PullCarry,
     Worktrees,
     NewWorktree,
     /// open branch `b` in a worktree, making one when it has none
@@ -105,12 +107,29 @@ pub enum Act {
     // the editor, see edit.rs
     EditFile(std::path::PathBuf, usize),
     Save,
+    /// read the open file again, dropping unsaved edits
+    ReloadFile,
     SaveThen(Box<Act>),
     DiscardThen(Box<Act>),
     CloseEditor,
     GoToLine,
     OpenPath(std::path::PathBuf),
     Undo,
+    /// a key with no action of its own, run as if typed; '\t' is tab
+    Key(char),
+    /// hides or shows changes that are only spaces or tabs
+    ToggleSpace,
+    /// the commits that changed the file under the cursor
+    FileLog,
+    /// one file's changes in a commit: the commit, and the file's path then
+    ShowCommitFile(String, String),
+    /// asks for text and lists the lines in all files that hold it
+    Search,
+    /// opens a search result: file, line, and its row in the list
+    OpenMatch(std::path::PathBuf, usize, usize),
+    /// the list of notes, and jumping to one by id
+    Notes,
+    GoNote(String),
 }
 
 /// The command palette: every action with its key.
@@ -121,11 +140,10 @@ pub fn palette(app: &App) -> Vec<Item> {
     match app.view {
         View::Files => v.extend(crate::files::palette_items()),
         View::Edit => v.extend([
-            item("Type", "i", Act::Nothing),
-            item("Save", ":w", Act::Save),
-            item("Close file", ":q", Act::CloseEditor),
-            item("Find", "/", Act::Find),
-            item("Go to line", ":", Act::GoToLine),
+            item("Save", "ctrl+s", Act::Save),
+            item("Close file", "esc q", Act::CloseEditor),
+            item("Find", "ctrl+f", Act::Find),
+            item("Go to line", "ctrl+g", Act::GoToLine),
             item("New file or folder (end with /)", "", Act::Create),
         ]),
         View::Changes => {
@@ -151,9 +169,20 @@ pub fn palette(app: &App) -> Vec<Item> {
                 item("Unfold file", "right", Act::Fold(false)),
                 item("Fold or unfold all files", "=", Act::FoldAll),
                 item("Two columns or one", "|", Act::ToggleView),
+                item("Hide or show whitespace changes", "", Act::ToggleSpace),
                 item("Show or hide git pane", "ctrl+b", Act::ToggleFiles),
                 item("New file or folder (end with /)", "", Act::Create),
                 item("Working tree", "alt+home", Act::WorkingTree),
+                item("Next hunk", "]", Act::Key(']')),
+                item("Previous hunk", "[", Act::Key('[')),
+                item("Next file", "}", Act::Key('}')),
+                item("Previous file", "{", Act::Key('{')),
+                item("First row", "g", Act::Key('g')),
+                item("Last row", "G", Act::Key('G')),
+                item("Page down", "space", Act::Key(' ')),
+                item("Next match", "n", Act::Key('n')),
+                item("Previous match", "N", Act::Key('N')),
+                item("Git pane or diff", "tab", Act::Key('\t')),
             ]);
         }
     }
@@ -169,10 +198,12 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Worktrees", "W", Act::Worktrees),
             item("New branch in a new worktree", "", Act::NewWorktree),
             item("Log", "L", Act::Log),
+            item("History of this file", "", Act::FileLog),
             item("Stash changes", "S", Act::Stash),
             item("Pop stash", "", Act::StashPop),
             item("Stashes", "", Act::Stashes),
             item("Checkpoints (one per agent prompt)", "K", Act::Checkpoints),
+            item("Notes", "", Act::Notes),
             item("Save a checkpoint now", "", Act::NewCheckpoint),
             item("Commit in editor", "", Act::CommitInEditor),
             item("Amend last commit", "", Act::Amend),
@@ -180,6 +211,7 @@ pub fn palette(app: &App) -> Vec<Item> {
         ]);
     }
     v.extend([
+        item("Search in all files", "", Act::Search),
         item("Files", "1", Act::Mode(View::Files)),
         item("Changes", "2", Act::Mode(View::Changes)),
     ]);
@@ -334,6 +366,19 @@ impl App {
             app.ask(q, a);
             Ok(())
         };
+        // a remote added in a shell changes no file, so nothing has loaded it yet
+        if matches!(a, Act::Push | Act::Pull | Act::Fetch) {
+            self.state = git::state();
+        }
+        if let Act::Key(c) = a {
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            // already typing: the key would go into the file
+            if self.view == View::Edit && self.editor.as_ref().is_some_and(|e| e.typing) {
+                return Ok(());
+            }
+            let code = if c == '\t' { KeyCode::Tab } else { KeyCode::Char(c) };
+            return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
         if self.view == View::Edit && matches!(a, Act::Find) {
             self.start_input(InputKind::Find, self.find_text.clone());
             return Ok(());
@@ -369,7 +414,11 @@ impl App {
                     return Ok(());
                 }
                 if self.editor.as_ref().is_none_or(|e| e.path != path) {
-                    self.editor = Some(crate::edit::Editor::open(path)?);
+                    let e = crate::edit::Editor::open(path)?;
+                    if e.latin1 {
+                        self.toast(format!("{} is not UTF-8: read as Latin-1, and saved the same way", e.name()), false);
+                    }
+                    self.editor = Some(e);
                 }
                 if self.view != View::Edit {
                     self.edit_from = self.view;
@@ -381,6 +430,11 @@ impl App {
                 return Ok(());
             }
             Act::Save => {
+                // another program wrote the file since it was read here
+                if !confirmed && self.editor.as_ref().is_some_and(|e| e.dirty() && e.changed_on_disk() && e.path.exists()) {
+                    self.ask_overwrite(Act::Save);
+                    return Ok(());
+                }
                 if let Some(e) = self.editor.as_mut() {
                     e.save()?;
                     let name = e.name();
@@ -389,10 +443,22 @@ impl App {
                 return Ok(());
             }
             Act::SaveThen(next) => {
+                if !confirmed && self.editor.as_ref().is_some_and(|e| e.dirty() && e.changed_on_disk() && e.path.exists()) {
+                    self.ask_overwrite(Act::SaveThen(next));
+                    return Ok(());
+                }
                 if let Some(e) = self.editor.as_mut() {
                     e.save()?;
                 }
                 return self.run_act(*next, true);
+            }
+            Act::ReloadFile => {
+                if let Some(e) = self.editor.as_mut() {
+                    e.reload()?;
+                    let name = e.name();
+                    self.toast(format!("Loaded {name} from disk"), false);
+                }
+                return Ok(());
             }
             Act::DiscardThen(next) => {
                 self.editor = None;
@@ -414,6 +480,20 @@ impl App {
             Act::Create => {
                 self.start_input(InputKind::Create, String::new());
                 return Ok(());
+            }
+            Act::Search => {
+                let last = self.search_text.clone();
+                self.start_input(InputKind::Search, last);
+            }
+            Act::OpenMatch(path, line, row) => {
+                // the list opens on this row the next time
+                self.search_row = row;
+                self.run_act(Act::EditFile(path.clone(), line), confirmed)?;
+                let text = self.search_text.clone();
+                if let Some(e) = self.editor.as_mut().filter(|e| e.path == path) {
+                    e.show_match(&text);
+                    self.find_text = text;
+                }
             }
             Act::GoToLine => {
                 self.start_input(InputKind::GoLine, String::new());
@@ -452,6 +532,9 @@ impl App {
                     Section::Commit if h.is_none() && lines.is_none() => bail!("Put the cursor on a hunk to revert it, or select lines with v"),
                     _ => {}
                 }
+                if (h.is_some() || lines.is_some()) && file.status != '?' {
+                    whole_hunks()?;
+                }
                 let verb = if revert { "Revert" } else { "Discard" };
                 if !confirmed {
                     let what = match (&lines, h) {
@@ -463,20 +546,19 @@ impl App {
                     return ask(self, format!("{verb} {what} {}{place}?", file.path), a);
                 }
                 // keep the file as it was, so u can bring the changes back
-                let before = std::fs::read(&file.path).ok();
+                let before = Kept::read(&file.path);
                 self.push_git_undo(GitUndo::Files(vec![(file.path.clone(), before)], verb.to_lowercase()));
                 let file = &self.diff.files[f];
                 match (file.status, h, &lines) {
                     (_, _, Some((_, sel))) => git::apply(&file.patch_lines(sel, true), &["-R"])?,
                     ('?', _, None) => std::fs::remove_file(&file.path)?,
-                    (_, Some(h), None) => git::apply(&file.patch(h), &["-R"])?,
+                    (_, Some(h), None) => git::apply(&file.patch(h, true), &["-R"])?,
                     (_, None, None) => git::run(&["restore", "--", &file.path])?,
                 }
                 self.diff.anchor = None;
                 self.diff.visual = false;
-                if revert {
-                    self.toast(format!("Reverted in {}; u undoes it", self.diff.files[f].path), false);
-                }
+                let done = if revert { "Reverted in" } else { "Discarded changes to" };
+                self.toast(format!("{done} {}; u undoes it", self.diff.files[f].path), false);
             }
             Act::StageAll => {
                 self.save_index("stage all");
@@ -488,13 +570,19 @@ impl App {
             }
             Act::Commit => {
                 if self.state.conflicts > 0 {
-                    bail!("Resolve the conflicts first, then continue with ctrl+p");
+                    bail!("Fix the conflicts first: e opens the file, s marks it resolved, then C continues");
+                }
+                // a merge or rebase with its conflicts resolved has its message already
+                if self.state.op.is_some() {
+                    return self.run_act(Act::Continue, false);
                 }
                 let all = self.state.staged == 0;
                 if all && self.state.changed == 0 {
                     bail!("Nothing to commit");
                 }
-                self.start_input(InputKind::Commit { all }, String::new());
+                // a message from a commit that failed or was cancelled comes back
+                let draft = self.draft.clone().unwrap_or_default();
+                self.start_input(InputKind::Commit { all }, draft);
             }
             Act::CommitInEditor => self.pending = Some(vec!["git".into(), "commit".into()]),
             Act::Amend => {
@@ -503,7 +591,7 @@ impl App {
             }
             Act::AmendKeepMessage => self.job("Amending", "Amended", &["commit", "--amend", "--no-edit"]),
             Act::Push => {
-                if git::git(&["remote"])?.trim().is_empty() {
+                if !self.state.remote {
                     bail!("This repository has no remote to push to");
                 }
                 if self.state.upstream {
@@ -512,8 +600,23 @@ impl App {
                     self.job("Pushing", "Pushed", &["push", "-u", "origin", "HEAD"]);
                 }
             }
-            Act::Pull => self.job("Pulling", "Pulled", &["pull", "--no-edit"]),
-            Act::Fetch => self.job("Fetching", "Fetched", &["fetch", "--all", "--prune"]),
+            Act::Pull => {
+                if !self.state.remote {
+                    bail!("This repository has no remote to pull from");
+                }
+                if !self.state.upstream {
+                    bail!("{} is not on the remote yet, so there is nothing to pull. P publishes it", self.state.branch);
+                }
+                self.job("Pulling", "Pulled", &["pull", "--no-edit"]);
+            }
+            // a different success word, so a second clash is reported, not asked about again
+            Act::PullCarry => self.job("Pulling", "Pulled, with your changes put back", &["pull", "--no-edit", "--autostash"]),
+            Act::Fetch => {
+                if !self.state.remote {
+                    bail!("This repository has no remote to fetch from");
+                }
+                self.job("Fetching", "Fetched", &["fetch", "--all", "--prune"]);
+            }
             Act::Continue | Act::Abort => {
                 let cmd = match self.state.op {
                     Some("Merging") => "merge",
@@ -637,23 +740,27 @@ impl App {
             Act::BranchMenu(b) => {
                 let remote = git::run(&["show-ref", "-q", "--verify", &format!("refs/remotes/{b}")]).is_ok();
                 let cur = self.state.branch.clone();
-                let mut items = vec![
-                    item(format!("Switch to {b}"), "", Act::Switch(b.clone())),
-                    item("Open in its own worktree", "", Act::WorktreeFor(b.clone())),
-                    item(format!("New branch from {b}"), "", Act::NewBranchFrom(b.clone())),
-                    item(format!("Compare {cur} with {b}"), "", Act::CompareBranch(b.clone())),
-                    item(format!("Merge {b} into {cur}"), "", Act::Merge(b.clone())),
-                    item(format!("Rebase {cur} onto {b}"), "", Act::Rebase(b.clone())),
-                ];
+                // the branch you are on cannot be switched to, compared or merged with itself
+                let mut items = vec![item(format!("New branch from {b}"), "", Act::NewBranchFrom(b.clone()))];
+                if b != cur {
+                    items = vec![
+                        item(format!("Switch to {b}"), "", Act::Switch(b.clone())),
+                        item("Open in its own worktree", "", Act::WorktreeFor(b.clone())),
+                        item(format!("New branch from {b}"), "", Act::NewBranchFrom(b.clone())),
+                        item(format!("Compare {cur} with {b}"), "", Act::CompareBranch(b.clone())),
+                        item(format!("Merge {b} into {cur}"), "", Act::Merge(b.clone())),
+                        item(format!("Rebase {cur} onto {b}"), "", Act::Rebase(b.clone())),
+                    ];
+                }
                 if remote {
                     items.push(item(format!("Delete {b} on the remote"), "", Act::DeleteRemoteBranch(b.clone())));
                 } else {
-                    items.extend([
-                        item(format!("Rename {b}"), "", Act::RenameBranch(b.clone())),
-                        item(format!("Push {b}"), "", Act::PushBranch(b.clone())),
-                        item(format!("Delete {b}"), "", Act::DeleteBranch(b.clone(), false)),
-                        item(format!("Force delete {b}"), "", Act::DeleteBranch(b.clone(), true)),
-                    ]);
+                    items.push(item(format!("Rename {b}"), "", Act::RenameBranch(b.clone())));
+                    items.push(item(format!("Push {b}"), "", Act::PushBranch(b.clone())));
+                    if b != cur {
+                        items.push(item(format!("Delete {b}"), "", Act::DeleteBranch(b.clone(), false)));
+                        items.push(item(format!("Force delete {b}"), "", Act::DeleteBranch(b.clone(), true)));
+                    }
                 }
                 self.picker = Some(Picker::new(b, items));
             }
@@ -696,6 +803,36 @@ impl App {
                 self.picker = Some(Picker::new("Log", items).preview().footer("Open: enter | More: right"));
                 self.picker_from = Some(self.args.clone());
             }
+            Act::ToggleSpace => {
+                let hide = !git::HIDE_SPACE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                self.toast(if hide { "Changes that are only spaces or tabs are hidden" } else { "Whitespace changes are shown again" }, false);
+            }
+            Act::FileLog => {
+                let Some(path) = self.ide_selection().map(|s| s.path) else { bail!("Put the cursor on a file first") };
+                let Some(rel) = path.strip_prefix(&format!("{}/", self.state.root)).map(String::from) else { bail!("{path} is not in this repository") };
+                // --follow goes on past a rename, and --name-only gives the file's path in each commit
+                let out = git::git(&["log", "-300", "--follow", "--name-only", "--format=%x01%H%x09%h  %s%x09%an, %ar", "--", &rel])?;
+                let items: Vec<Item> = out
+                    .split('\x01')
+                    .filter_map(|c| {
+                        let mut lines = c.lines();
+                        let mut p = lines.next()?.split('\t');
+                        let (h, s, who) = (p.next()?, p.next()?, p.next().unwrap_or(""));
+                        let then = lines.find(|l| !l.is_empty()).unwrap_or(&rel);
+                        Some(item(s, who, Act::ShowCommitFile(h.into(), then.into())).more(Act::CommitMenu(h.into())))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    bail!("{rel} is in no commit yet");
+                }
+                let name = rel.rsplit('/').next().unwrap_or(&rel);
+                self.picker = Some(Picker::new(format!("History of {name}"), items).preview().footer("Open: enter | More: right"));
+                self.picker_from = Some(self.args.clone());
+            }
+            Act::ShowCommitFile(c, path) => {
+                let args = self.commit_file_args(&c, &path);
+                self.navigate(args)?
+            }
             Act::ShowCommit(c) => self.navigate(git::commit_args(&c))?,
             Act::CommitMenu(c) => {
                 let short: String = c.chars().take(7).collect();
@@ -717,7 +854,7 @@ impl App {
                 }
                 self.toast("Stashed your changes; Pop stash is in ?", false);
             }
-            Act::StashPop => self.job("Popping stash", "Popped stash", &["stash", "pop"]),
+            Act::StashPop => self.job = Some((Job::git("Popping stash", &["stash", "pop"]).quiet(), "Popped the stash".into())),
             Act::Stashes => {
                 let items: Vec<Item> = lines(&["stash", "list", "--format=%gd\t%s\t%cr"])?
                     .into_iter()
@@ -741,6 +878,17 @@ impl App {
                 ];
                 self.picker = Some(Picker::new(s, items));
             }
+            Act::StashRun("drop", ref s) => {
+                if !confirmed {
+                    return ask(self, "Drop this stash? Its changes are deleted".into(), a.clone());
+                }
+                // the stash is a commit, which git keeps for a while: u stores it again
+                let hash = git::git(&["rev-parse", s])?.trim().to_string();
+                let name = git::git(&["log", "-1", "--format=%gs", "-g", s])?.trim().to_string();
+                git::run(&["stash", "drop", s])?;
+                self.push_git_undo(GitUndo::Stash(hash, name));
+                self.toast("Dropped the stash; u brings it back", false);
+            }
             Act::StashRun(how, s) => self.job("Working", &format!("Stash {how}"), &["stash", how, &s]),
             Act::ShowStash(s) => self.navigate(vec![format!("{s}^"), s])?,
             Act::Checkpoints => {
@@ -761,8 +909,8 @@ impl App {
             }
             Act::CheckpointMenu(c) => {
                 let items = vec![
-                    item("Show changes after this prompt", "", Act::ShowCheckpoint(c.clone())),
-                    item("Show all changes since this prompt", "", Act::CheckpointSince(c.clone())),
+                    item("Show what this prompt changed", "", Act::ShowCheckpoint(c.clone())),
+                    item("Show every change from this prompt until now", "", Act::CheckpointSince(c.clone())),
                     item("Restore files to before this prompt", "", Act::RestoreCheckpoint(c.clone())),
                 ];
                 self.picker = Some(Picker::new("Checkpoint", items));
@@ -779,7 +927,7 @@ impl App {
             }
             Act::RestoreCheckpoint(ref c) => {
                 if !confirmed {
-                    return ask(self, "Restore files to this checkpoint? The files as they are now are saved as a checkpoint first".into(), a.clone());
+                    return ask(self, "Restore files to before this prompt? Current files are saved first".into(), a.clone());
                 }
                 crate::checkpoints::restore(std::path::Path::new("."), c)?;
                 self.browse.load();
@@ -799,10 +947,50 @@ impl App {
                 return self.run_act(Act::EditFile(path, line), false);
             }
             Act::Note => self.start_note(),
+            Act::Notes => {
+                // one row per thread: where it is, what it says, who has answered
+                let notes = &self.store.notes;
+                let items: Vec<Item> = notes
+                    .iter()
+                    .filter(|n| n.parent.is_none())
+                    .map(|n| {
+                        let replies = notes.iter().filter(|r| r.parent.as_deref() == Some(&n.id)).count();
+                        let hint = match replies {
+                            0 => n.author.clone(),
+                            1 => format!("{}, 1 reply", n.author),
+                            r => format!("{}, {r} replies", n.author),
+                        };
+                        item(format!("{}  {}", n.place(), n.body), hint, Act::GoNote(n.id.clone()))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    bail!("No notes yet. In Changes, c adds one on the line under the cursor");
+                }
+                self.picker = Some(Picker::new("Notes", items).footer("Go to: enter"));
+                return Ok(());
+            }
+            Act::GoNote(id) => {
+                let Some(n) = self.store.notes.iter().find(|n| n.id == id).cloned() else { bail!("That note is gone") };
+                if !self.args.is_empty() && !self.diff.files.iter().any(|f| f.path == n.file) {
+                    self.navigate(vec![])?;
+                }
+                self.view = View::Changes;
+                self.focus = crate::Focus::Diff;
+                if !self.diff.goto_note(&id) {
+                    // the file has no changes to show the note under
+                    let path = std::path::Path::new(&self.state.root).join(&n.file);
+                    self.toast(format!("{} has no changes here, so the note shows only in this list", n.file), false);
+                    return self.run_act(Act::EditFile(path, n.line as usize), false);
+                }
+                return Ok(());
+            }
             Act::DeleteNote => {
                 if let Some(id) = self.diff.cursor_note().map(|n| n.id.clone()) {
-                    self.store.remove(&id)?;
+                    let gone = self.store.remove(&id)?;
+                    let what = if gone.len() > 1 { "Deleted the note and its replies" } else { "Deleted the note" };
+                    self.push_git_undo(GitUndo::Notes(gone));
                     self.diff.set_notes(self.store.notes.clone());
+                    self.toast(format!("{what}; u brings it back"), false);
                 }
                 return Ok(());
             }
@@ -865,6 +1053,7 @@ impl App {
     fn stage(&mut self, whole_file: bool) -> Result<()> {
         // with lines selected, s stages or unstages only those lines
         if let (false, Some((f, sel))) = (whole_file, self.diff.selected_changes()) {
+            whole_hunks()?;
             let file = &self.diff.files[f];
             match file.section {
                 Section::Changes => git::apply(&file.patch_lines(&sel, false), &["--cached"])?,
@@ -884,13 +1073,22 @@ impl App {
             (Section::Commit, _) => bail!("Staging works in the working tree: alt+home"),
             (Section::Conflicts, _) => git::run(&["add", "--", path])?,
             (Section::Changes, _) if file.status == '?' => git::run(&["add", "--", path])?,
-            (Section::Changes, Some(h)) => git::apply(&file.patch(h), &["--cached"])?,
+            (Section::Changes, Some(h)) => whole_hunks().and_then(|_| git::apply(&file.patch(h, false), &["--cached"]))?,
             (Section::Changes, None) => git::run(&["add", "-A", "--", path])?,
-            (Section::Staged, Some(h)) => git::apply(&file.patch(h), &["--cached", "-R"])?,
+            (Section::Staged, Some(h)) => whole_hunks().and_then(|_| git::apply(&file.patch(h, true), &["--cached", "-R"]))?,
             (Section::Staged, None) => git::run(&["restore", "--staged", "--", path])?,
         }
         Ok(())
     }
+}
+
+/// Refuses to apply a hunk while whitespace changes are hidden: the hunk on
+/// screen then leaves part of the change out, and git would not take it.
+fn whole_hunks() -> Result<()> {
+    if git::HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("Whitespace changes are hidden, so this is not the whole change. Show them (ctrl+p, whitespace), or press a for the whole file");
+    }
+    Ok(())
 }
 
 fn app_is_files_act(a: &Act) -> bool {
@@ -919,14 +1117,61 @@ fn app_is_files_act(a: &Act) -> bool {
 }
 
 /// A git change that u can take back.
+/// A file as it was on disk: its bytes and mode, or where a link pointed.
+pub enum Kept {
+    File(Vec<u8>, std::fs::Permissions),
+    Link(std::path::PathBuf),
+}
+
+impl Kept {
+    fn read(path: &str) -> Option<Kept> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if m.file_type().is_symlink() {
+            return std::fs::read_link(path).ok().map(Kept::Link);
+        }
+        Some(Kept::File(std::fs::read(path).ok()?, m.permissions()))
+    }
+
+    /// Puts `kept` back at `path`. A link that is there now is removed first:
+    /// writing to it would change the file it points to.
+    fn put_back(path: &str, kept: Option<Kept>) -> Result<()> {
+        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        if link || !matches!(kept, Some(Kept::File(..))) {
+            let _ = std::fs::remove_file(path);
+        }
+        match kept {
+            Some(Kept::File(bytes, mode)) => {
+                std::fs::write(path, bytes)?;
+                std::fs::set_permissions(path, mode)?;
+            }
+            Some(Kept::Link(to)) => std::os::unix::fs::symlink(to, path)?,
+            None => {}
+        }
+        Ok(())
+    }
+}
+
 pub enum GitUndo {
     /// the index before a stage or unstage, as a tree
     Index(String, String),
-    /// file contents before a discard; None when the file did not exist
-    Files(Vec<(String, Option<Vec<u8>>)>, String),
+    /// files as they were before a discard; None when the file did not exist
+    Files(Vec<(String, Option<Kept>)>, String),
+    /// a deleted note and its replies
+    Notes(Vec<crate::notes::Note>),
+    /// a dropped stash: its commit and its name in the list
+    Stash(String, String),
 }
 
 impl App {
+    /// The diff of one file in commit `c`, with its name for the top bar.
+    pub fn commit_file_args(&mut self, c: &str, path: &str) -> Vec<String> {
+        let mut args = git::commit_args(c);
+        args.extend(["--".to_string(), path.to_string()]);
+        let name = git::git(&["log", "-1", "--format=%h %s", c]).map_or(c.to_string(), |s| s.trim().to_string());
+        self.labels.insert(args.clone(), format!("{name}  ({path})"));
+        args
+    }
+
     /// Records the index, so u can undo the stage that follows.
     pub fn save_index(&mut self, what: &str) {
         if let Ok(tree) = git::git(&["write-tree"]) {
@@ -955,16 +1200,60 @@ impl App {
                 what
             }
             GitUndo::Files(files, what) => {
-                for (path, bytes) in files {
-                    match bytes {
-                        Some(b) => std::fs::write(&path, b)?,
-                        None => drop(std::fs::remove_file(&path)),
-                    }
+                for (path, kept) in files {
+                    Kept::put_back(&path, kept)?;
                 }
                 what
+            }
+            GitUndo::Notes(notes) => {
+                self.store.restore(notes)?;
+                self.diff.set_notes(self.store.notes.clone());
+                "deleting the note".into()
+            }
+            GitUndo::Stash(hash, name) => {
+                git::run(&["stash", "store", "-m", &name, &hash])?;
+                "dropping the stash".into()
             }
         };
         self.toast(format!("Undid {what}"), false);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kept;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn undo_of_a_discard_keeps_links_and_modes() {
+        let d = std::env::temp_dir().join(format!("kelp-kept-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let at = |n: &str| d.join(n).to_string_lossy().into_owned();
+        std::fs::write(at("a.txt"), "A").unwrap();
+        std::fs::write(at("b.txt"), "B").unwrap();
+        // a link that the discard pointed back at a.txt returns to b.txt, and a.txt is not written
+        std::os::unix::fs::symlink("b.txt", at("link")).unwrap();
+        let kept = Kept::read(&at("link"));
+        std::fs::remove_file(at("link")).unwrap();
+        std::os::unix::fs::symlink("a.txt", at("link")).unwrap();
+        Kept::put_back(&at("link"), kept).unwrap();
+        assert_eq!(std::fs::read_link(at("link")).unwrap().to_string_lossy(), "b.txt");
+        assert_eq!(std::fs::read_to_string(at("a.txt")).unwrap(), "A");
+        // a file gets its text and its mode back
+        std::fs::write(at("run.sh"), "new").unwrap();
+        std::fs::set_permissions(at("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kept = Kept::read(&at("run.sh"));
+        std::fs::write(at("run.sh"), "old").unwrap();
+        std::fs::set_permissions(at("run.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        Kept::put_back(&at("run.sh"), kept).unwrap();
+        assert_eq!(std::fs::read_to_string(at("run.sh")).unwrap(), "new");
+        assert_eq!(std::fs::metadata(at("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        // a file that did not exist is removed again
+        std::fs::write(at("fresh.txt"), "x").unwrap();
+        Kept::put_back(&at("fresh.txt"), None).unwrap();
+        assert!(!d.join("fresh.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

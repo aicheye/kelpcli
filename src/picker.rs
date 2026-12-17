@@ -115,6 +115,12 @@ impl Picker {
         Picker { at: Some((x, y)), ..Self::new("", items) }
     }
 
+    /// Starts with row `sel` selected instead of the first.
+    pub fn at_row(mut self, sel: usize) -> Self {
+        self.sel = sel;
+        self
+    }
+
     pub fn placeholder(mut self, text: &str) -> Self {
         self.placeholder = text.into();
         self
@@ -281,9 +287,16 @@ impl Picker {
             buf.set_style(r, st);
             let hits = self.hits(&it.label);
             let mut spans = vec![Span::raw(" ")];
-            for (ci, ch) in it.label.chars().enumerate() {
+            // a long label stops two columns short of the hint
+            let room = (r.width as usize).saturating_sub(it.hint.chars().count() + 4);
+            let n = it.label.chars().count();
+            let keep = if n > room { room.saturating_sub(1) } else { n };
+            for (ci, ch) in it.label.chars().take(keep).enumerate() {
                 let hs = if hits.contains(&(ci as u32)) { st.patch(style::focus()).fg(style::MOD) } else { st };
                 spans.push(Span::styled(ch.to_string(), hs));
+            }
+            if keep < n {
+                spans.push(Span::styled("…", st));
             }
             Line::from(spans).render(r, buf);
             Line::from(Span::styled(format!("{} ", it.hint), style::chrome())).right_aligned().render(r, buf);
