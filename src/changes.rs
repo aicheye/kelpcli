@@ -341,10 +341,9 @@ impl App {
         for (y, row) in self.git_rows.iter().enumerate().skip(self.git_scroll).take(h) {
             let r = Rect { y: list.y + (y - self.git_scroll) as u16, height: 1, ..list };
             let cursor = focused && y == self.git_sel;
-            // with the keys here, only the cursor row is filled; a bar marks what the diff shows
+            // one filled row: the cursor with the keys here, else what the diff shows
             let fill = |here: bool| if cursor { style::selected() } else if here && !focused { Style::new().bg(style::SEL) } else { Style::new() };
-            // not in the moment before the diff follows the cursor: the bar would flash on the row just left
-            let bar = |here: bool| Span::styled(if here && focused && !cursor && !self.pane_preview { "▎ " } else { "  " }, style::chrome());
+            let indent = || Span::raw("  ");
             // the row's text on the left, cut to leave room for what is on the right
             let draw = |buf: &mut Buffer, st: Style, left: Vec<Span>, right: Vec<Span>| {
                 buf.set_style(r, st);
@@ -394,7 +393,7 @@ impl App {
                     // a folded file is one you have read: its name and counts are grey
                     let read = self.diff.is_folded(*i);
                     let left = vec![
-                        bar(here),
+                        indent(),
                         Span::styled(format!("{} ", file.status), Style::new().fg(style::status(file.status))),
                         Span::styled(name, if read { style::chrome().patch(st) } else { st }),
                         Span::styled(if dir.is_empty() { String::new() } else { format!("  {dir}") }, style::chrome()),
@@ -426,7 +425,7 @@ impl App {
                     let stash = &self.stashes[*i];
                     let here = shown_stash.as_deref() == Some(stash.hash.as_str());
                     let st = fill(here);
-                    let left = vec![bar(here), Span::styled("≡ ", Style::new().fg(style::STASH)), Span::styled(stash.name.clone(), st)];
+                    let left = vec![indent(), Span::styled("≡ ", Style::new().fg(style::STASH)), Span::styled(stash.name.clone(), st)];
                     draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(stash.time)), style::chrome())]);
                 }
                 GitRow::Commit(i) => {
@@ -442,7 +441,7 @@ impl App {
                         _ => Span::styled("○ ", style::chrome()),
                     };
                     let (scope, rest) = c.subject.split_at(scope_len(&c.subject));
-                    let left = vec![bar(here), dot, Span::styled(scope.to_string(), Style::new().fg(style::REMOTE)), Span::styled(rest.to_string(), st)];
+                    let left = vec![indent(), dot, Span::styled(scope.to_string(), Style::new().fg(style::REMOTE)), Span::styled(rest.to_string(), st)];
                     // in a file's history: the lines each commit added and removed, when there is room
                     let mut right = vec![];
                     if self.file_log.is_some() && r.width >= 34 {
@@ -603,6 +602,18 @@ impl App {
 
     /// Puts the diff cursor on the file selected in the git pane, so stage
     /// and discard act on it.
+    /// With the keys in the git pane on a file, the filled row follows the diff
+    /// when it moves to another file, so one row says which file is shown.
+    fn pane_follows_diff(&mut self) {
+        if self.focus != Focus::Git || !matches!(self.git_rows.get(self.git_sel), Some(GitRow::File(_))) {
+            return;
+        }
+        let cur = self.diff.current_file();
+        if let Some(i) = self.git_rows.iter().position(|r| matches!(r, GitRow::File(f) if *f == cur)) {
+            self.git_sel = i;
+        }
+    }
+
     pub fn git_target(&mut self) -> bool {
         if let Some(GitRow::File(f)) = self.git_rows.get(self.git_sel) {
             let f = *f;
@@ -637,6 +648,8 @@ impl App {
                     }
                     if matches!(s.git_rows[i as usize], GitRow::File(_) | GitRow::Stash(_) | GitRow::Commit(_)) {
                         s.git_sel = i as usize;
+                        // the filled row of a file is the file the diff shows
+                        s.git_target();
                         // in a file's history the diff follows the selected commit
                         s.pane_preview = s.file_log.is_some();
                         return;
@@ -695,6 +708,7 @@ impl App {
             KeyCode::Char('n' | 'N') => {
                 let t = self.find_text.clone();
                 self.diff.search(&t, k.code == KeyCode::Char('N'));
+                self.pane_follows_diff();
                 return Ok(());
             }
             KeyCode::Left if alt => Act::Back,
@@ -732,6 +746,7 @@ impl App {
                     KeyCode::Char('{') => self.diff.goto_file((self.diff.current_file() + n - 1) % n),
                     _ => {}
                 }
+                self.pane_follows_diff();
                 return Ok(());
             }
         };
@@ -771,8 +786,10 @@ impl App {
             // a sideways wheel shows the rest of long lines; the last 20 columns stay
             MouseEventKind::ScrollRight if inside(self.diff_area) => self.diff.left = (self.diff.left + 6).min(self.diff.longest().saturating_sub(20)),
             MouseEventKind::ScrollLeft if inside(self.diff_area) => self.diff.left = self.diff.left.saturating_sub(6),
-            MouseEventKind::ScrollDown if inside(self.diff_area) => self.diff.scroll_by(3),
-            MouseEventKind::ScrollUp if inside(self.diff_area) => self.diff.scroll_by(-3),
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside(self.diff_area) => {
+                self.diff.scroll_by(if matches!(m.kind, MouseEventKind::ScrollDown) { 3 } else { -3 });
+                self.pane_follows_diff();
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside(self.git_list) => {
                 let down = matches!(m.kind, MouseEventKind::ScrollDown);
                 let max = self.git_rows.len().saturating_sub(self.git_list.height as usize);
@@ -789,6 +806,7 @@ impl App {
                 self.drag = Drag::DiffBar;
                 let top = style::scrollbar_top(m.row.saturating_sub(self.diff_bar.y) as usize, self.diff.height, self.diff.row_count());
                 self.diff.scroll_by(top as isize - self.diff.scroll as isize);
+                self.pane_follows_diff();
             }
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
                 if self.drag == Drag::PaneBar || (inside(self.pane_bar) && self.drag == Drag::None && matches!(m.kind, MouseEventKind::Down(_))) =>
