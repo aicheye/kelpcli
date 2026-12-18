@@ -853,12 +853,15 @@ fn age_of(secs: u64) -> String {
     }
 }
 
-/// Changes whenever the working tree, the index or the stash list does: git
-/// status, the size and modification time of every changed file, the stashes.
+/// Changes whenever the working tree, the index, the stash list or a branch does: git
+/// status, the size and modification time of every changed file, the stashes, and where
+/// HEAD and the local and remote branches point, which a push from a shell moves.
 pub fn fingerprint() -> String {
     let out = git(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default();
     let mut fp = out.clone();
     fp += &git(&["stash", "list", "--format=%H"]).unwrap_or_default();
+    fp += &git(&["rev-parse", "HEAD"]).unwrap_or_default();
+    fp += &git(&["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"]).unwrap_or_default();
     for entry in out.split('\0') {
         if let Some(path) = entry.get(3..)
             && let Ok(m) = std::fs::metadata(path) {
