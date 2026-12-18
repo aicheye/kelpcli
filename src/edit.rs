@@ -532,6 +532,22 @@ impl Editor {
         (start < end).then(|| line[start..end].iter().collect())
     }
 
+    /// The selected text when it is on one line, for a find box to open with. Every place
+    /// it is in gets marked, and the cursor goes to the start of the selected one.
+    pub fn find_selected(&mut self) -> Option<String> {
+        let (start, _) = self.ta.selection_range()?;
+        let text = self.selected_text().filter(|t| !t.is_empty() && !t.contains('\n'))?;
+        self.ta.cancel_selection();
+        jump(&mut self.ta, start);
+        self.find(&text, false);
+        Some(text)
+    }
+
+    /// Whether matches of a find are marked in the text.
+    pub fn finding(&self) -> bool {
+        self.ta.search_pattern().is_some()
+    }
+
     /// The first and last row of a selection that covers more than one line.
     pub fn selected_rows(&self) -> Option<(usize, usize)> {
         let ((r1, _), (r2, c2)) = self.ta.selection_range()?;
@@ -571,6 +587,18 @@ impl Editor {
             return false;
         }
         let found = if back { self.ta.search_back(false) } else { self.ta.search_forward(true) };
+        self.ta.cancel_selection();
+        found
+    }
+
+    /// The next match after the cursor, or with `back` the one before it. `find` stays
+    /// on a match under the cursor, which is right while its text is still being typed.
+    pub fn find_step(&mut self, pattern: &str, back: bool) -> bool {
+        let _ = self.ta.set_search_pattern(regex::escape(pattern));
+        if pattern.is_empty() {
+            return false;
+        }
+        let found = if back { self.ta.search_back(false) } else { self.ta.search_forward(false) };
         self.ta.cancel_selection();
         found
     }
@@ -622,6 +650,8 @@ impl Editor {
         if self.ta.lines() == before.lines.as_slice() {
             return;
         }
+        // an edit ends a find: its marks go
+        let _ = self.ta.set_search_pattern("");
         let new_step = kind != self.last_kind || kind == 3 || space || self.last_at.elapsed().as_millis() > 1000;
         if new_step {
             self.past.push(before);

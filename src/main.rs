@@ -521,7 +521,7 @@ impl App {
                 }
                 self.diff.search(t, back)
             }
-            _ => self.editor.as_mut().is_some_and(|e| e.find(t, back)),
+            _ => self.editor.as_mut().is_some_and(|e| if step { e.find_step(t, back) } else { e.find(t, back) }),
         }
     }
 
@@ -1352,7 +1352,7 @@ impl App {
             KeyCode::F(3) => {
                 let t = self.find_text.clone();
                 if let Some(e) = self.editor.as_mut() {
-                    e.find(&t, k.modifiers.contains(KeyModifiers::SHIFT));
+                    e.find_step(&t, k.modifiers.contains(KeyModifiers::SHIFT));
                 }
                 return Ok(());
             }
@@ -1380,6 +1380,7 @@ impl App {
                     if !e.one_cursor() {
                         e.typing = false;
                         e.ta.cancel_selection();
+                        e.find("", false);
                     }
                 } else {
                     e.key(k);
@@ -1401,8 +1402,10 @@ impl App {
                 if e.one_cursor() {
                     return Ok(());
                 }
-                let had = e.ta.selection_range().is_some_and(|(a, b)| a != b);
+                // a selection or the marks of a find go first
+                let had = e.ta.selection_range().is_some_and(|(a, b)| a != b) || e.finding();
                 e.ta.cancel_selection();
+                e.find("", false);
                 if !had && !self.solo {
                     // a second esc goes back; the file stays open in tab 3
                     return self.act(Act::Mode(self.edit_from));
@@ -1436,7 +1439,7 @@ impl App {
             'u' => e.undo(),
             'n' | 'N' => {
                 let t = self.find_text.clone();
-                e.find(&t, c == 'N');
+                e.find_step(&t, c == 'N');
             }
             '/' => return self.act(Act::Find),
             // q quits kelp, as on the other tabs; x closes the file, like the ✕ on its tab
@@ -1489,8 +1492,12 @@ impl App {
         self.mouse = Some((m.column, m.row));
         self.browse.mouse = self.mouse;
         if self.input.is_some() {
-            // a click elsewhere cancels the box
+            // a click elsewhere cancels the box, and a find's marks go with it
             if matches!(m.kind, MouseEventKind::Down(_)) {
+                let finding = self.input.as_ref().is_some_and(|i| matches!(i.kind, InputKind::Find | InputKind::Replace { .. } | InputKind::ReplaceWith { .. }));
+                if let Some(e) = self.editor.as_mut().filter(|_| finding) {
+                    e.find("", false);
+                }
                 self.input = None;
             }
             return Ok(());
