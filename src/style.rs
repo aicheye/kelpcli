@@ -70,7 +70,10 @@ pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize
     if n <= h || h == 0 {
         return;
     }
-    let thumb = (top * h / n)..((top + h) * h).div_ceil(n);
+    // the lighter part keeps one length while it moves, and reaches both ends
+    let len = (h * h).div_ceil(n).max(1);
+    let start = (top * h / n).min(h - len);
+    let thumb = start..start + len;
     for row in 0..h {
         let (a, b) = (row * n / h, ((row + 1) * n).div_ceil(h).min(n));
         let here = marks.get(a..b.max(a)).unwrap_or(&[]);
@@ -197,4 +200,22 @@ impl Tints {
 fn mix(c: (u8, u8, u8), bg: (u8, u8, u8), a: f32) -> Color {
     let m = |x: u8, y: u8| (x as f32 * a + y as f32 * (1.0 - a)).round() as u8;
     Color::Rgb(m(c.0, bg.0), m(c.1, bg.1), m(c.2, bg.2))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_scrollbar_keeps_one_length_and_reaches_both_ends() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let (h, n) = (30usize, 100usize);
+        // the rows drawn lighter with the view's first line at `top`
+        let lit = |top: usize| -> Vec<usize> {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 1, h as u16));
+            super::scrollbar(&mut buf, (0, 0), h, n, top, &[], false);
+            (0..h).filter(|&y| buf[(0, y as u16)].bg == super::THUMB).collect()
+        };
+        let lengths: std::collections::HashSet<usize> = (0..=n - h).map(|top| lit(top).len()).collect();
+        assert_eq!(lengths.len(), 1);
+        assert_eq!((lit(0)[0], *lit(n - h).last().unwrap()), (0, h - 1));
+    }
 }
