@@ -409,6 +409,10 @@ impl App {
             return self.key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         if self.view == View::Edit && matches!(a, Act::Find) {
+            // the selected text when there is some, else the last search
+            if let Some(text) = self.editor.as_mut().and_then(|e| e.find_selected()) {
+                self.find_text = text;
+            }
             self.start_input(InputKind::Find, self.find_text.clone());
             return Ok(());
         }

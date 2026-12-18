@@ -51,6 +51,10 @@ finds. `esc` stops typing, so the keys above work in the editor too. Then
 `enter` types again, `x` closes the file and `esc` goes back with the file
 still open. `q` quits kelp, as on the other tabs.
 
+`ctrl+f` starts with the selected text when some is selected. `enter` goes to
+the next place, `shift+enter` to the one before. The marks on the matches go
+when the box closes, on `esc`, or when you edit the file.
+
 `ctrl+r` replaces a text in the file: it asks for the text, shows how many
 places have it, then asks what to put there. With lines selected it replaces
 only in those lines. One `ctrl+z` takes the whole replace back.
