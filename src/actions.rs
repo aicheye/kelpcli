@@ -131,11 +131,20 @@ pub enum Act {
     Blame,
     /// asks for text and lists the lines in all files that hold it
     Search,
+    /// in the editor: asks for a text and what to put in its place
+    Replace,
+    /// in the editor: one more cursor, on the line above (-1) or below (1)
+    AddCursor(i32),
     /// opens a search result: file, line, and its row in the list
     OpenMatch(std::path::PathBuf, usize, usize),
     /// the list of notes, and jumping to one by id
     Notes,
     GoNote(String),
+    /// adds the open review threads of this branch's pull request as notes
+    PullRequestNotes,
+    /// the folders kelp was opened in, to open one of them here
+    Folders,
+    OpenFolder(String),
 }
 
 /// The command palette: every action with its key.
@@ -149,7 +158,10 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Save", "ctrl+s", Act::Save),
             item("Close file", "esc x", Act::CloseEditor),
             item("Find", "ctrl+f", Act::Find),
+            item("Replace in this file, or in the selected lines", "ctrl+r", Act::Replace),
             item("Go to line", "ctrl+g", Act::GoToLine),
+            item("Add a cursor on the line above", "ctrl+alt+up", Act::AddCursor(-1)),
+            item("Add a cursor on the line below", "ctrl+alt+down", Act::AddCursor(1)),
             item("Blame: who last changed each line", "esc b", Act::Blame),
             item("New file or folder (end with /)", "", Act::Create),
         ]),
@@ -211,6 +223,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Stashes", "", Act::Stashes),
             item("Checkpoints (one per agent prompt)", "K", Act::Checkpoints),
             item("Notes", "", Act::Notes),
+            item("Add the pull request's review comments as notes", "", Act::PullRequestNotes),
             item("Rewind: restore files to before the last prompt", "", Act::Rewind),
             item("Save a checkpoint now", "", Act::NewCheckpoint),
             item("Commit in editor", "", Act::CommitInEditor),
@@ -220,6 +233,7 @@ pub fn palette(app: &App) -> Vec<Item> {
     }
     v.extend([
         item("Search in all files", "", Act::Search),
+        item("Open folder: recent ones first", "", Act::Folders),
         item("Files", "1", Act::Mode(View::Files)),
         item("Changes", "2", Act::Mode(View::Changes)),
     ]);
@@ -497,8 +511,24 @@ impl App {
                 return Ok(());
             }
             Act::Search => {
+                // from the editor: the selected text, or the word the cursor is in. A word that
+                // holds the last search is where that search led, so the search stays as it was
                 let last = self.search_text.clone();
-                self.start_input(InputKind::Search, last);
+                let word = self.editor.as_mut().filter(|_| self.view == View::Edit).and_then(|e| e.word());
+                let text = word.filter(|w| last.is_empty() || !w.to_lowercase().contains(&last.to_lowercase())).unwrap_or(last);
+                self.start_input(InputKind::Search, text);
+            }
+            Act::AddCursor(d) => {
+                if let Some(e) = self.editor.as_mut().filter(|_| self.view == View::Edit) {
+                    e.add_cursor_line(d);
+                }
+                return Ok(());
+            }
+            Act::Replace => {
+                let Some(e) = self.editor.as_mut().filter(|_| self.view == View::Edit) else { bail!("Open a file in the editor first") };
+                let rows = e.selected_rows();
+                let text = e.word().unwrap_or(self.find_text.clone());
+                self.start_input(InputKind::Replace { rows }, text);
             }
             Act::OpenMatch(path, line, row) => {
                 // the list opens on this row the next time
@@ -1098,6 +1128,35 @@ impl App {
             }
             Act::Reload => {
                 self.browse.load();
+            }
+            Act::PullRequestNotes => {
+                // `kelp pr` in the background: it asks GitHub, which takes a second
+                let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+                self.job = Some((Job::run("Reading the pull request", &exe, &["pr"]), String::new()));
+                return Ok(());
+            }
+            Act::Folders => {
+                let here = if self.in_git { self.state.root.clone() } else { self.browse.cwd.to_string_lossy().into_owned() };
+                let recent = crate::settings::recent_folders();
+                let row = |p: &String| {
+                    let name = std::path::Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
+                    let label = if *p == here { format!("{name}  (open)") } else { name };
+                    item(label, tilde(p), Act::OpenFolder(p.clone()))
+                };
+                let mut items: Vec<Item> = recent.iter().map(row).collect();
+                items.extend(crate::settings::neighbours(&recent).iter().map(row));
+                self.picker = Some(Picker::new("Open folder", items).placeholder("Recent folders first, then the repositories next to them").footer("Open: enter"));
+                return Ok(());
+            }
+            Act::OpenFolder(path) => {
+                self.browse.cd(path.clone().into());
+                self.sync_repo(true)?;
+                crate::settings::remember_folder(&path);
+                self.solo = false;
+                // as at the start: the changes when there are any
+                self.view = if self.in_git && !self.diff.files.is_empty() { View::Changes } else { View::Files };
+                self.toast(format!("Opened {}", tilde(&path)), false);
+                return Ok(());
             }
             Act::Palette => {
                 let mut items = palette(self);

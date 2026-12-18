@@ -1244,7 +1244,7 @@ mod tests {
         let line = d.rows.iter().position(|r| matches!(r, Row::Line(0, 1, 2))).unwrap();
         let mark = d.mark(line).unwrap();
         let mut after = diff(TWO);
-        let note = Note { id: "n1".into(), file: "a.txt".into(), side: "new".into(), line: 1, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false };
+        let note = Note { id: "n1".into(), file: "a.txt".into(), side: "new".into(), line: 1, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false, source: None };
         after.set_notes(vec![note]);
         after.restore(&mark);
         assert!(matches!(after.rows[after.cursor], Row::Line(0, 1, 2)));
@@ -1253,7 +1253,7 @@ mod tests {
 
     #[test]
     fn notes_that_go_or_lose_their_line() {
-        let note = |id: &str, line| Note { id: id.into(), file: "a.txt".into(), side: "new".into(), line, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false };
+        let note = |id: &str, line| Note { id: id.into(), file: "a.txt".into(), side: "new".into(), line, body: "x".into(), author: "user".into(), parent: None, anchor: vec![], stale: false, source: None };
         // the cursor is on a note under "+ELEVEN"; the note is deleted: the cursor takes that line
         let mut d = diff(TWO);
         d.set_notes(vec![note("n1", 11)]);

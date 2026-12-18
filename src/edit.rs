@@ -124,6 +124,9 @@ pub struct Editor {
     future: Vec<Snap>,
     last_kind: u8,
     last_at: std::time::Instant,
+    /// the other cursors, as (row, column): alt+click and ctrl+alt+up or
+    /// down add them, and a key then types or moves at every cursor
+    more: Vec<(usize, usize)>,
 }
 
 /// Moves the cursor to a row and column. The text area's own jump stops at
@@ -264,7 +267,93 @@ impl Editor {
             future: vec![],
             last_kind: 0,
             last_at: std::time::Instant::now(),
+            more: vec![],
         })
+    }
+
+    /// How many cursors there are.
+    pub fn cursors(&self) -> usize {
+        self.more.len() + 1
+    }
+
+    /// Goes back to one cursor. Returns whether there were more.
+    pub fn one_cursor(&mut self) -> bool {
+        !std::mem::take(&mut self.more).is_empty()
+    }
+
+    /// Adds a cursor at `at`, which becomes the one the view follows. On a cursor, removes it.
+    pub fn add_cursor(&mut self, at: (usize, usize)) {
+        let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
+        self.ta.cancel_selection();
+        if let Some(i) = self.more.iter().position(|&p| p == at) {
+            self.more.remove(i);
+        } else if at == (r, c) {
+            // the cursor under the click goes; another one takes its place
+            if let Some(p) = self.more.pop() {
+                jump(&mut self.ta, p);
+            }
+        } else {
+            self.more.push((r, c));
+            jump(&mut self.ta, at);
+        }
+    }
+
+    /// Adds a cursor on the line above (-1) or below (1) all the cursors, in the column of this one.
+    pub fn add_cursor_line(&mut self, d: i32) {
+        let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
+        let rows = self.more.iter().map(|p| p.0).chain([r]);
+        let edge = if d < 0 { rows.min() } else { rows.max() }.unwrap_or(r) as i32;
+        if let Some(line) = usize::try_from(edge + d).ok().and_then(|to| self.ta.lines().get(to).map(|l| (to, l.chars().count()))) {
+            self.add_cursor((line.0, c.min(line.1)));
+        }
+    }
+
+    /// Runs `edit` at every cursor, the last one first. An edit leaves the
+    /// text after it as it was, so a cursor that is done keeps its place when
+    /// counted from the end of the file and of its line.
+    fn at_each(&mut self, mut edit: impl FnMut(&mut Self) -> bool) -> bool {
+        let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
+        self.ta.cancel_selection();
+        // (place, is the one the view follows)
+        let mut all: Vec<((usize, usize), bool)> = self.more.iter().map(|&p| (p, false)).chain([((r, c), true)]).collect();
+        all.sort_by_key(|&(p, main)| (p, !main));
+        all.dedup_by_key(|a| a.0);
+        let mut used = false;
+        let mut from_end = vec![];
+        for &(p, main) in all.iter().rev() {
+            jump(&mut self.ta, p);
+            used |= edit(self);
+            let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
+            let lines = self.ta.lines();
+            from_end.push(((lines.len() - 1 - r, lines[r].chars().count() - c), main));
+        }
+        let lines = self.ta.lines();
+        let place = |(rows, cols): (usize, usize)| {
+            let r = (lines.len() - 1).saturating_sub(rows);
+            (r, lines[r].chars().count().saturating_sub(cols))
+        };
+        let here = from_end.iter().find(|a| a.1).map(|a| place(a.0)).unwrap_or((r, c));
+        // cursors that met are one cursor
+        let mut more: Vec<(usize, usize)> = from_end.iter().filter(|a| !a.1).map(|a| place(a.0)).filter(|&p| p != here).collect();
+        more.sort();
+        more.dedup();
+        self.more = more;
+        jump(&mut self.ta, here);
+        used
+    }
+
+    /// Whether a key does the same thing at every cursor: typing, deleting
+    /// and moving. Any other key goes back to one cursor first.
+    fn for_each_cursor(k: &KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Char('w' | 'h' | 'v') if ctrl && !alt => true,
+            KeyCode::Char(_) => !ctrl && !alt || (ctrl && alt),
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => true,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => !alt,
+            _ => false,
+        }
     }
 
     pub fn name(&self) -> String {
@@ -340,6 +429,7 @@ impl Editor {
     }
 
     pub fn goto_line(&mut self, line: usize) {
+        self.more.clear();
         self.ta.cancel_selection();
         jump(&mut self.ta, (line.saturating_sub(1), 0));
         let h = self.area.height.max(1) as usize;
@@ -391,6 +481,7 @@ impl Editor {
     }
 
     fn copy_inner(&mut self, cut: bool) -> Option<String> {
+        self.more.clear();
         if !self.ta.is_selecting() || self.ta.selection_range().is_some_and(|(a, b)| a == b) {
             self.ta.cancel_selection();
             self.ta.move_cursor(CursorMove::Head);
@@ -413,7 +504,10 @@ impl Editor {
 
     pub fn paste_text(&mut self, text: &str) {
         let before = self.snap();
-        self.paste_inner(text);
+        self.at_each(|e| {
+            e.paste_inner(text);
+            true
+        });
         self.record(before, 3, false);
     }
 
@@ -422,6 +516,53 @@ impl Editor {
             self.ta.cut();
         }
         self.ta.insert_str(text.replace("\r\n", "\n"));
+    }
+
+    /// The selected text when it is on one line, or else the word the cursor is in or next to.
+    pub fn word(&mut self) -> Option<String> {
+        if let Some(t) = self.selected_text().filter(|t| !t.is_empty()) {
+            return (!t.contains('\n')).then_some(t);
+        }
+        let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
+        let line: Vec<char> = self.ta.lines()[r].chars().collect();
+        let in_word = |i: &usize| line[*i].is_alphanumeric() || line[*i] == '_';
+        let c = c.min(line.len());
+        let start = (0..c).rev().take_while(in_word).last().unwrap_or(c);
+        let end = (c..line.len()).take_while(in_word).last().map_or(c, |i| i + 1);
+        (start < end).then(|| line[start..end].iter().collect())
+    }
+
+    /// The first and last row of a selection that covers more than one line.
+    pub fn selected_rows(&self) -> Option<(usize, usize)> {
+        let ((r1, _), (r2, c2)) = self.ta.selection_range()?;
+        // a selection that ends at the start of a line does not hold that line
+        let last = if c2 == 0 { r2.saturating_sub(1) } else { r2 };
+        (r1 != r2).then_some((r1, last))
+    }
+
+    /// How many times `find` is in the file, or in `rows` of it.
+    pub fn count(&self, find: &str, rows: Option<(usize, usize)>) -> usize {
+        let (a, b) = rows.unwrap_or((0, usize::MAX));
+        if find.is_empty() {
+            return 0;
+        }
+        self.ta.lines().iter().enumerate().filter(|(i, _)| (a..=b).contains(i)).map(|(_, l)| l.matches(find).count()).sum()
+    }
+
+    /// Replaces every `find` in the file, or in `rows` of it, as one undo step. Returns how many.
+    pub fn replace_all(&mut self, find: &str, with: &str, rows: Option<(usize, usize)>) -> usize {
+        let n = self.count(find, rows);
+        if n == 0 {
+            return 0;
+        }
+        let (a, b) = rows.unwrap_or((0, usize::MAX));
+        let before = self.snap();
+        let lines = before.lines.iter().enumerate().map(|(i, l)| if (a..=b).contains(&i) { l.replace(find, with) } else { l.clone() }).collect();
+        // after a replace in selected lines the cursor is on the first of them
+        let cursor = rows.map_or(before.cursor, |(a, _)| (a, 0));
+        self.restore(Snap { lines, cursor });
+        self.record(before, 3, false);
+        n
     }
 
     pub fn find(&mut self, pattern: &str, back: bool) -> bool {
@@ -457,6 +598,7 @@ impl Editor {
         ta.set_yank_text(self.ta.yank_text());
         jump(&mut ta, (s.cursor.0, s.cursor.1));
         self.ta = ta;
+        self.more.clear();
         self.last_kind = 0;
     }
 
@@ -506,6 +648,11 @@ impl Editor {
             },
             _ => {}
         }
+        // ctrl+alt+up and down add a cursor on the next line
+        if let (KeyCode::Up | KeyCode::Down, true) = (k.code, ctrl && k.modifiers.contains(KeyModifiers::ALT)) {
+            self.add_cursor_line(if k.code == KeyCode::Up { -1 } else { 1 });
+            return true;
+        }
         let before = self.snap();
         let kind = match k.code {
             KeyCode::Char(_) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => 1,
@@ -513,7 +660,16 @@ impl Editor {
             _ => 3,
         };
         let space = matches!(k.code, KeyCode::Char(' ')) && self.last_kind == 1;
-        let used = self.key_inner(k);
+        let used = if self.more.is_empty() {
+            self.key_inner(k)
+        } else if Self::for_each_cursor(&k) {
+            // without shift: several cursors have no selections
+            let k = KeyEvent::new(k.code, k.modifiers - KeyModifiers::SHIFT);
+            self.at_each(|e| e.key_inner(k))
+        } else {
+            self.more.clear();
+            self.key_inner(k)
+        };
         self.record(before, kind, space);
         used
     }
@@ -651,7 +807,13 @@ impl Editor {
                 self.left = self.left.saturating_sub(6);
                 self.follow = false;
             }
+            // alt+click adds a cursor, or removes the one under it
+            MouseEventKind::Down(MouseButton::Left) if inside && m.modifiers.contains(KeyModifiers::ALT) => {
+                let to = at(self);
+                self.add_cursor(to);
+            }
             MouseEventKind::Down(MouseButton::Left) if inside => {
+                self.more.clear();
                 let (r, c) = at(self);
                 let double = self.last_click.is_some_and(|(t, x, y)| x == m.column && y == m.row && t.elapsed().as_millis() < 400);
                 self.last_click = Some((std::time::Instant::now(), m.column, m.row));
@@ -868,6 +1030,13 @@ impl Editor {
                     paint(buf, a, b, Style::new().bg(Color::Indexed(3)).fg(Color::Indexed(0)));
                 }
             }
+            // the other cursors: the terminal draws only one, so these are cells in reverse
+            for &(_, c) in self.more.iter().filter(|p| p.0 == r) {
+                let x = col_of(line, c);
+                if x >= self.left && x - self.left < w {
+                    buf[(x0 + (x - self.left) as u16, row.y)].set_style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+            }
             if let Some(((r1, c1), (r2, c2))) = sel
                 && r >= r1 && r <= r2 {
                     let a = if r == r1 { c1 } else { 0 };
@@ -907,11 +1076,14 @@ impl Editor {
     pub fn position(&self) -> String {
         let ratatui_textarea::DataCursor(r, c) = self.ta.cursor();
         let mut s = format!("Ln {}, Col {}", r + 1, c + 1);
+        if !self.more.is_empty() {
+            s = format!("{} cursors  {s}", self.cursors());
+        }
         if let Some(((r1, c1), (r2, c2))) = self.ta.selection_range() {
-            let n = if r1 == r2 { c2 - c1 } else { r2 - r1 + 1 };
-            let what = if r1 == r2 { "chars" } else { "lines" };
+            // lines count as in `selected_rows`, which Replace works on
+            let (n, what) = self.selected_rows().map_or((c2 - c1, "char"), |(a, b)| (b + 1 - a, "line"));
             if (r1, c1) != (r2, c2) {
-                s = format!("{n} {what} selected  {s}");
+                s = format!("{n} {what}{} selected  {s}", if n == 1 { "" } else { "s" });
             }
         }
         s
@@ -994,6 +1166,61 @@ mod tests {
         assert_eq!(crate::style::scrollbar_top(9, 10, 100), 85);
         assert_eq!(crate::style::scrollbar_top(9, 10, 4), 0);
     }
+    #[test]
+    fn keys_work_at_every_cursor() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::env::temp_dir().join(format!("kelp-cursors-{}.txt", std::process::id()));
+        std::fs::write(&p, "let a = 1;\nlet b = 2;\nlet c = 3;\n").unwrap();
+        let mut e = super::Editor::open(p.clone()).unwrap();
+        let key = |e: &mut super::Editor, code, m| e.key(KeyEvent::new(code, m));
+        let text = |e: &super::Editor| e.ta.lines().join("|");
+        // a cursor on each line, after "let "
+        for _ in 0..4 {
+            key(&mut e, KeyCode::Right, KeyModifiers::NONE);
+        }
+        key(&mut e, KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        key(&mut e, KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!((e.cursors(), e.position().as_str()), (3, "3 cursors  Ln 3, Col 5"));
+        key(&mut e, KeyCode::Char('m'), KeyModifiers::NONE);
+        key(&mut e, KeyCode::Char('_'), KeyModifiers::NONE);
+        assert_eq!(text(&e), "let m_a = 1;|let m_b = 2;|let m_c = 3;");
+        key(&mut e, KeyCode::Backspace, KeyModifiers::NONE);
+        key(&mut e, KeyCode::End, KeyModifiers::NONE);
+        key(&mut e, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut e, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(text(&e), "let ma = 1;|x|let mb = 2;|x|let mc = 3;|x");
+        // one undo step for each key, at every cursor; undo leaves one cursor
+        e.undo();
+        e.undo();
+        assert_eq!((text(&e), e.cursors()), ("let ma = 1;|let mb = 2;|let mc = 3;".to_string(), 1));
+        // two cursors on one line, and a paste at both; cursors that meet become one
+        e.goto_line(1);
+        e.add_cursor((0, 4));
+        e.paste_text("<>");
+        assert_eq!(text(&e), "<>let <>ma = 1;|let mb = 2;|let mc = 3;");
+        key(&mut e, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(e.cursors(), 1);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn replace_all_in_the_file_or_in_rows() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::env::temp_dir().join(format!("kelp-replace-{}.txt", std::process::id()));
+        std::fs::write(&p, "a total\ntotal total\nend total\n").unwrap();
+        let mut e = super::Editor::open(p.clone()).unwrap();
+        assert_eq!((e.count("total", None), e.count("total", Some((1, 1)))), (4, 2));
+        assert_eq!(e.replace_all("total", "n", Some((1, 1))), 2);
+        assert_eq!(e.ta.lines().join("|"), "a total|n n|end total");
+        assert_eq!(e.replace_all("total", "", None), 2);
+        e.undo();
+        assert_eq!(e.ta.lines().join("|"), "a total|n n|end total");
+        // the word the cursor is in, for the search and replace boxes
+        e.goto_line(3);
+        assert_eq!(e.word().as_deref(), Some("end"));
+        let _ = std::fs::remove_file(p);
+    }
+
     #[test]
     fn ctrl_w_deletes_word() {
         let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,5 +1,6 @@
-//! Git commands that take a while (push, pull, merge, commit) run on a
-//! thread so the window stays usable; the result comes back as one line.
+//! Commands that take a while (push, pull, merge, commit, reading a pull
+//! request) run on a thread so the window stays usable; the result comes
+//! back as one line.
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -15,10 +16,16 @@ impl Job {
     /// Starts `git args`. Git may not prompt or open an editor, so it fails
     /// with a message instead of waiting for input that cannot come.
     pub fn git(label: &str, args: &[&str]) -> Job {
+        Self::run(label, "git", args)
+    }
+
+    /// Starts `program args`, for a command that is not git: `kelp pr`.
+    pub fn run(label: &str, program: &str, args: &[&str]) -> Job {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let program = program.to_string();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let out = Command::new("git")
+            let out = Command::new(program)
                 .args(&args)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_EDITOR", "true")
@@ -58,6 +65,8 @@ fn summary(text: &str, failed: bool) -> String {
     let at = |test: &dyn Fn(&str) -> bool| text.lines().position(|l| test(l.trim()));
     let last = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, _)| i).last();
     if failed {
+        // kelp's own commands start their error with a capital
+        let text = &text.replace("\nError: ", "\nerror: ");
         let line = crate::git::error_line(text).or(at(&|l| l.starts_with("hint:"))).or(last);
         return line.map_or(String::new(), |i| crate::git::sentence(text, i));
     }
