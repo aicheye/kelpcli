@@ -64,7 +64,7 @@ pub fn note(args: &[String]) -> Result<()> {
             if line == 0 {
                 bail!("Lines count from 1");
             }
-            let note = Note { id: String::new(), file, side: side.into(), line, body: text.join(" "), author, parent: None, anchor: vec![], stale: false };
+            let note = Note { id: String::new(), file, side: side.into(), line, body: text.join(" "), author, parent: None, anchor: vec![], stale: false, source: None };
             println!("{}", store.add(note)?);
         }
         ["reply", id, text @ ..] if !text.is_empty() => println!("{}", store.reply(id, &author, &text.join(" "))?),
@@ -123,7 +123,8 @@ fn selection_context(gd: &Path, cwd: &Path, sid: &str) -> Option<String> {
 }
 
 /// Agent hook. `prompt` saves a checkpoint and prints user notes this session has not seen;
-/// `stop` blocks the stop once per seen note that still has no reply.
+/// `stop` blocks the stop once per seen note that still has no reply. Both record
+/// whether the session is working, for the status bar of a kelp window.
 pub fn hook(mode: &str) -> Result<()> {
     if !matches!(mode, "prompt" | "stop") {
         bail!("usage: kelp hook prompt|stop");
@@ -137,19 +138,32 @@ pub fn hook(mode: &str) -> Result<()> {
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
     let (Some(sid), Some(cwd)) = (v["session_id"].as_str(), v["cwd"].as_str()) else { return Ok(()) };
     let Ok(gd) = git_dir(Path::new(cwd)) else { return Ok(()) };
+    let agents = crate::agents::file(&gd);
     if mode == "prompt" {
         // a checkpoint of the files before the agent works on this prompt;
         // a failure must not block the prompt, so it is only logged
-        if let Err(e) = crate::checkpoints::create(Path::new(cwd), v["prompt"].as_str().unwrap_or("")) {
+        let checkpoint = crate::checkpoints::create(Path::new(cwd), v["prompt"].as_str().unwrap_or("")).unwrap_or_else(|e| {
             eprintln!("kelp checkpoint: {e:#}");
-        }
+            String::new()
+        });
+        crate::agents::prompt(&agents, sid, &checkpoint, v["transcript_path"].as_str().unwrap_or(""));
     }
     if mode == "prompt"
         && let Some(text) = selection_context(&gd, Path::new(cwd), sid) {
             println!("{text}");
         }
+    let blocked = notes_hook(mode, &v, &gd, cwd, sid);
+    // a stop that the notes block is not one: the agent goes on to reply
+    if mode == "stop" && !matches!(blocked, Ok(true)) {
+        crate::agents::stop(&agents, sid, Path::new(cwd));
+    }
+    blocked.map(|_| ())
+}
+
+/// The notes part of the hook. Returns whether it blocked the stop.
+fn notes_hook(mode: &str, v: &serde_json::Value, gd: &Path, cwd: &str, sid: &str) -> Result<bool> {
     if !gd.join("kelp/notes.json").exists() {
-        return Ok(());
+        return Ok(false);
     }
     let store = Store::open(Path::new(cwd))?;
     // the worktree's top folder; in a linked worktree the git dir is not inside it
@@ -175,7 +189,8 @@ pub fn hook(mode: &str) -> Result<()> {
         if let Some(code) = n.anchor.get(1).filter(|c| !c.trim().is_empty()) {
             s += &format!("\n  line: {}", code.trim());
         }
-        s += &format!("\n  note: {}", n.body);
+        // a note from `kelp pr` has a line for each comment of its thread
+        s += &format!("\n  note: {}", n.body.replace('\n', "\n        "));
         if let Some(p) = store.thread_start(n) {
             s += &format!("\n  (in reply to: {})", p.body);
         }
@@ -187,7 +202,7 @@ pub fn hook(mode: &str) -> Result<()> {
         "prompt" => {
             let new: Vec<&Note> = open.into_iter().filter(|n| !seen.contains(&n.id)).collect();
             if new.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             println!("The user left these notes in the kelp window for {root}.");
             println!("Treat them as part of this request: act on each one, then reply to it with what you did, or why you did not, so the reply shows under the note:");
@@ -199,12 +214,12 @@ pub fn hook(mode: &str) -> Result<()> {
         }
         "stop" => {
             if v["stop_hook_active"].as_bool() == Some(true) {
-                return Ok(());
+                return Ok(false);
             }
             let pending: Vec<&Note> =
                 open.into_iter().filter(|n| seen.contains(&n.id) && !nagged.contains(&n.id)).collect();
             if pending.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let mut reason = format!("These kelp notes from the user have no reply yet. Reply to each with `{reply}` saying what you changed, or why you did not:\n");
             for n in &pending {
@@ -219,5 +234,5 @@ pub fn hook(mode: &str) -> Result<()> {
     std::fs::create_dir_all(state.parent().unwrap())?;
     use std::io::Write;
     std::fs::OpenOptions::new().create(true).append(true).open(&state)?.write_all(log.as_bytes())?;
-    Ok(())
+    Ok(mode == "stop" && !log.is_empty())
 }

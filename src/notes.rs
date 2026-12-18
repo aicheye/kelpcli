@@ -26,6 +26,9 @@ pub struct Note {
     /// edited or removed. Worked out on load, not saved.
     #[serde(skip)]
     pub stale: bool,
+    /// for a note that `kelp pr` made: the address of the review thread it copies
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Note {
@@ -224,7 +227,34 @@ impl Store {
         let Some(p) = self.notes.iter().find(|n| n.id == parent).cloned() else { bail!("no note {parent}") };
         // replies hang off the first note of the thread
         let root = p.parent.clone().unwrap_or(p.id.clone());
-        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), stale: false, ..p })
+        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), stale: false, source: None, ..p })
+    }
+
+    /// Adds each of `notes` whose `source` no note has yet; a note that has it
+    /// gets the new text. Returns how many were added and how many changed.
+    pub fn import(&mut self, notes: Vec<Note>) -> Result<(usize, usize)> {
+        self.reload()?;
+        let (mut added, mut changed) = (0, 0);
+        for mut n in notes {
+            if let Some(old) = self.notes.iter_mut().find(|o| o.parent.is_none() && o.source.is_some() && o.source == n.source) {
+                if old.body != n.body {
+                    old.body = n.body;
+                    changed += 1;
+                }
+                continue;
+            }
+            if n.side == "new"
+                && let Some(text) = read(&self.root.join(&n.file)) {
+                    n.anchor = around(&text.lines().collect::<Vec<_>>(), n.line);
+                }
+            n.id = self.next_id();
+            self.notes.push(n);
+            added += 1;
+        }
+        if added + changed > 0 {
+            self.save()?;
+        }
+        Ok((added, changed))
     }
 
     /// Removes a note and, for the first note of a thread, its replies.
@@ -318,6 +348,7 @@ mod tests {
             parent: parent.map(String::from),
             anchor: vec![],
             stale: false,
+            source: None,
         };
         let mut s = super::Store { path: dir.join("notes.json"), notes: vec![], mtime: None, root: dir.clone() };
         let first = s.add(note("first", None)).unwrap();

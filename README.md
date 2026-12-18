@@ -51,6 +51,14 @@ finds. `esc` stops typing, so the keys above work in the editor too. Then
 `enter` types again, `x` closes the file and `esc` goes back with the file
 still open. `q` quits kelp, as on the other tabs.
 
+`ctrl+r` replaces a text in the file: it asks for the text, shows how many
+places have it, then asks what to put there. With lines selected it replaces
+only in those lines. One `ctrl+z` takes the whole replace back.
+
+`alt+click` adds a cursor, and `ctrl+alt+up` or `ctrl+alt+down` adds one on
+the next line. Typing, deleting, pasting and the arrow keys then work at
+every cursor. `esc` goes back to one cursor.
+
 A bar left of a line marks it as added (green) or changed (yellow) and not
 staged yet, and a red foot under a line marks lines removed after it. The
 status bar counts them for the file you are in ("1 line added  2 changed
@@ -99,6 +107,11 @@ key yet:
 
 - **Search in all files**: every line that holds a text, tracked or not.
   Enter opens the file on the match; searching again returns to the same row.
+  From the editor it starts with the selected text, or the word the cursor
+  is in.
+- **Open folder**: the folders kelp was opened in, newest first, then the
+  repositories next to them. Type part of a name and press enter to open it
+  in this window.
 - **Hide or show whitespace changes**: leaves out changes that are only
   spaces or tabs, for a file that was re-indented. Hunks cannot be staged
   while they are hidden; `a` still stages the file.
@@ -124,6 +137,15 @@ every agent.
   says so. `?` then "Notes" lists every note and jumps to one.
 - **Selection.** Lines you select with `v`, or in the editor, are added to
   your next prompt, once per selection and up to 200 lines.
+- **Status.** While an agent works on a prompt, the status bar says "agent
+  working 3 min". When it stops, a toast says how long it took and how many
+  files it changed. Nothing opens: `K` shows the changes. An interrupt in
+  Claude Code clears the status without a toast.
+- **Review comments.** `kelp pr` adds the review threads of this branch's
+  pull request on GitHub that are not resolved as notes, one note per
+  thread, so the next prompt hands them to the agent. `kelp pr 12` reads
+  pull request 12. Running it again adds only new threads. It needs the
+  `gh` command, and is also in the list under `?`.
 
 In Claude Code, `/ide` with kelp picked also shares the selection directly.
 
@@ -135,3 +157,7 @@ folder):
 - `kelp/notes.json`: notes
 - `kelp/selection.json`: the current selection, removed when cleared
 - `kelp/checkpoint-index`: the index used to build checkpoints
+- `kelp/agents.json`: which agent sessions are working
+
+Pane sizes and the list of opened folders are in `~/.local/state/kelp`
+(or `$XDG_STATE_HOME/kelp`).

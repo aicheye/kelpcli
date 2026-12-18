@@ -1,4 +1,5 @@
 mod actions;
+mod agents;
 mod browse;
 mod checkpoints;
 mod setup;
@@ -12,6 +13,7 @@ mod git;
 mod jobs;
 mod notes;
 mod picker;
+mod pr;
 mod preview;
 mod settings;
 mod style;
@@ -120,6 +122,8 @@ pub struct App {
     state: git::RepoState,
     /// the newest commits and all stashes, for the git pane
     recent: Vec<git::Commit>,
+    /// which agent sessions work in this repository, from the hooks
+    agents: agents::Watch,
     stashes: Vec<git::Stash>,
     /// the git pane row under the mouse: its stage button shows
     git_hover: Option<usize>,
@@ -213,6 +217,10 @@ pub enum InputKind {
     GoLine,
     /// text to look for in all files
     Search,
+    /// in the editor: the text to replace, in `rows` when lines were selected
+    Replace { rows: Option<(usize, usize)> },
+    /// what to put in place of `find`, which is there `count` times
+    ReplaceWith { find: String, rows: Option<(usize, usize)>, count: usize },
 }
 
 /// A text box drawn where its action happens: under the line or file it
@@ -381,8 +389,10 @@ impl App {
                 ide.write_lock(&root);
             }
             self.in_git = true;
+            settings::remember_folder(&root);
             self.commit_limit = 50;
             self.store = notes::Store::open_or_empty(std::path::Path::new("."));
+            self.agents = agents::Watch::new(&self.store.path);
             self.args.clear();
             self.history = vec![vec![]];
             self.hpos = 0;
@@ -563,7 +573,7 @@ impl App {
                         if done == "Committed" {
                             self.draft = None;
                         }
-                        self.toast(format!("{done}: {s}").trim_end_matches(": ").to_string(), false)
+                        self.toast(format!("{done}: {s}").trim_end_matches(": ").trim_start_matches(": ").to_string(), false)
                     }
                     Err(e) if done == "Committed" => self.toast(format!("{e} (your message is kept: press C)"), true),
                     // git refuses to pull over uncommitted changes to the same files
@@ -593,6 +603,9 @@ impl App {
         }
         if self.checked.elapsed() >= self.check_every && self.job.is_none() {
             let began = Instant::now();
+            for said in self.agents.poll() {
+                self.toast(said, false);
+            }
             match self.view {
                 View::Files | View::Edit => self.browse.refresh(),
                 View::Changes => {
@@ -658,7 +671,7 @@ impl App {
             }
             _ => self.anchor(),
         };
-        let fresh = matches!(kind, InputKind::Find | InputKind::Search) && !text.is_empty();
+        let fresh = matches!(kind, InputKind::Find | InputKind::Search | InputKind::Replace { .. }) && !text.is_empty();
         self.input = Some(Input { kind, text, pos, at, fresh, missed: false });
     }
 
@@ -701,6 +714,26 @@ impl App {
     }
 
     fn submit(&mut self, inp: Input) -> Result<()> {
+        // these two take the text as typed: a space at either end counts
+        match inp.kind {
+            InputKind::Replace { rows } => {
+                let count = self.editor.as_ref().map_or(0, |e| e.count(&inp.text, rows));
+                if count == 0 {
+                    let place = if rows.is_some() { "the selected lines" } else { "this file" };
+                    anyhow::bail!("No \"{}\" in {place}", inp.text);
+                }
+                self.start_input(InputKind::ReplaceWith { find: inp.text, rows, count }, String::new());
+                return Ok(());
+            }
+            InputKind::ReplaceWith { find, rows, .. } => {
+                let Some(e) = self.editor.as_mut() else { return Ok(()) };
+                let n = e.replace_all(&find, &inp.text, rows);
+                e.find("", false);
+                self.toast(format!("Replaced \"{find}\" with \"{}\" in {}; ctrl+z undoes it", inp.text, plural(n, "place")), false);
+                return Ok(());
+            }
+            _ => {}
+        }
         let text = inp.text.trim();
         if let InputKind::GoLine = inp.kind {
             if text.is_empty() {
@@ -727,7 +760,7 @@ impl App {
             }
             InputKind::Note { anchor: Some((file, side, line)), .. } => {
                 let author = "user".into();
-                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false };
+                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false, source: None };
                 self.store.add(n)?;
             }
             InputKind::NewBranch { from } => {
@@ -776,7 +809,7 @@ impl App {
         }
         match k.code {
             KeyCode::Esc => {
-                if matches!(inp.kind, InputKind::Find)
+                if matches!(inp.kind, InputKind::Find | InputKind::Replace { .. } | InputKind::ReplaceWith { .. })
                     && let Some(e) = self.editor.as_mut() {
                         e.find("", false);
                     }
@@ -810,6 +843,7 @@ impl App {
                     InputKind::Commit { .. } | InputKind::Amend => Some("a commit message"),
                     InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree => Some("a branch name"),
                     InputKind::Rename | InputKind::Create => Some("a name"),
+                    InputKind::Replace { .. } => Some("the text to replace"),
                     _ => None,
                 };
                 if let (Some(what), true) = (needs, inp.text.trim().is_empty()) {
@@ -818,7 +852,7 @@ impl App {
                 }
                 let inp = self.input.take().unwrap();
                 // a name that is refused stays in the box, to be changed and tried again
-                let named = matches!(inp.kind, InputKind::Rename | InputKind::Create | InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree | InputKind::GoTo | InputKind::Search);
+                let named = matches!(inp.kind, InputKind::Rename | InputKind::Create | InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree | InputKind::GoTo | InputKind::Search | InputKind::Replace { .. });
                 let back = named.then(|| inp.clone());
                 return match (self.submit(inp), back) {
                     (Err(e), Some(back)) if self.input.is_none() && self.picker.is_none() => {
@@ -874,7 +908,7 @@ impl App {
             self.browse.filter = inp.text.clone();
             self.browse.apply_filter();
         }
-        if matches!(inp.kind, InputKind::Find) {
+        if matches!(inp.kind, InputKind::Find | InputKind::Replace { .. }) {
             self.find_text = inp.text.clone();
             let t = inp.text.clone();
             let found = self.find_next(&t, false, false);
@@ -910,6 +944,9 @@ impl App {
             InputKind::Find => "Find".into(),
             InputKind::GoLine => "Go to line".into(),
             InputKind::Search => "Search in all files".into(),
+            InputKind::Replace { rows: None } => "Replace in this file".into(),
+            InputKind::Replace { rows: Some((a, b)) } => format!("Replace in {}", plural(b + 1 - a, "selected line")),
+            InputKind::ReplaceWith { find, count, .. } => format!("Replace \"{find}\" in {} with", plural(*count, "place")),
         }
     }
 
@@ -941,6 +978,9 @@ impl App {
                         InputKind::Find => " next: enter | back: shift+enter ",
                         InputKind::GoLine => " enter: go | esc: cancel ",
                         InputKind::Search => " enter: search | esc: cancel ",
+                        InputKind::Replace { .. } if inp.missed => " no match | esc: cancel ",
+                        InputKind::Replace { .. } => " enter: next step | esc: cancel ",
+                        InputKind::ReplaceWith { .. } => " enter: replace all | esc: cancel ",
                         InputKind::Commit { .. } | InputKind::Amend => " enter: commit | esc: cancel ",
                         InputKind::NewBranch { .. } | InputKind::NewWorktree | InputKind::Create => " enter: create | esc: cancel ",
                         InputKind::Rename | InputKind::RenameBranch(_) => " enter: rename | esc: cancel ",
@@ -1053,6 +1093,7 @@ impl App {
             View::Files => self.files_hints(),
             View::Changes if !self.in_git => ("CHANGES", vec![("1", "files")]),
             View::Changes => self.changes_hints(),
+            View::Edit if e.is_some_and(|e| e.cursors() > 1) => ("EDIT", vec![("esc", "one cursor"), ("ctrl+s", "save")]),
             View::Edit if e.is_some_and(|e| e.typing) => ("EDIT", vec![("ctrl+s", "save"), ("esc", "stop typing"), ("ctrl+f", "find")]),
             View::Edit if e.is_some_and(|e| e.blame.is_some()) => ("BLAME", vec![("b", "hide blame"), ("H", "this line's commit"), ("enter", "type"), ("esc", "back")]),
             View::Edit => ("READ", vec![("enter", "type"), ("x", "close file"), ("b", "blame"), ("/", "find"), ("esc", "back")]),
@@ -1094,6 +1135,10 @@ impl App {
         }
         if !self.stashes.is_empty() {
             right.push(Span::styled(format!("  ≡{} stashed", self.stashes.len()), Style::new().fg(style::STASH)));
+        }
+        // shown only while one works: its stop is a toast
+        if let Some(s) = self.agents.status() {
+            right.push(Span::styled(format!("  {s}"), bold));
         }
         if self.ide.as_ref().is_some_and(|i| i.clients() > 0) {
             right.push(Span::styled("  ⧉ Claude", style::chrome()));
@@ -1269,6 +1314,7 @@ impl App {
         let act = match k.code {
             KeyCode::Char('s') if ctrl => Act::Save,
             KeyCode::Char('f') if ctrl => Act::Find,
+            KeyCode::Char('r') if ctrl => Act::Replace,
             KeyCode::F(3) => {
                 let t = self.find_text.clone();
                 if let Some(e) = self.editor.as_mut() {
@@ -1294,10 +1340,13 @@ impl App {
                 if !e.typing {
                     return self.command_key(k);
                 }
-                // esc stops typing: the keys become commands, as on the other tabs
+                // esc stops typing: the keys become commands, as on the other tabs.
+                // With several cursors it first goes back to one
                 if k.code == KeyCode::Esc {
-                    e.typing = false;
-                    e.ta.cancel_selection();
+                    if !e.one_cursor() {
+                        e.typing = false;
+                        e.ta.cancel_selection();
+                    }
                 } else {
                     e.key(k);
                 }
@@ -1315,6 +1364,9 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let c = match k.code {
             KeyCode::Esc => {
+                if e.one_cursor() {
+                    return Ok(());
+                }
                 let had = e.ta.selection_range().is_some_and(|(a, b)| a != b);
                 e.ta.cancel_selection();
                 if !had && !self.solo {
@@ -1651,6 +1703,8 @@ Usage:
                         (t3code uses the Claude Code and Codex ones)
   kelp setup --remove [agent...]  take them out again
   kelp hook prompt|stop  agent hooks: a checkpoint per prompt, and new notes
+  kelp pr [number]      add the open review threads of a GitHub pull request as
+                        notes (default: the pull request of this branch; needs gh)
   kelp --help | --version
 
 Keys (press ? in kelp for all of them):
@@ -1666,7 +1720,8 @@ Keys (press ? in kelp for all of them):
       the git pane, → on one compares with it or restores the file from it
   esc backs out one level; 1 2 3 switch tabs; q quits
   ctrl+z undoes on every tab (u does too, except while typing in the editor)
-  the editor opens ready to type: ctrl+s saves, ctrl+z undoes, ctrl+f finds.
+  the editor opens ready to type: ctrl+s saves, ctrl+z undoes, ctrl+f finds,
+    ctrl+r replaces. alt+click or ctrl+alt+up/down adds a cursor.
     esc stops typing, so the keys above work; then enter types again and
     x closes the file
     after esc, b shows who last changed each line; H then opens the
@@ -1697,6 +1752,7 @@ fn main() -> Result<()> {
         Some("note") => return cli::note(&args[1..]),
         Some("hook") => return cli::hook(args.get(1).map_or("", String::as_str)),
         Some("setup") => return setup::setup(&args[1..]),
+        Some("pr") => return pr::run(&args[1..]),
         _ => {}
     }
     // `kelp <folder>` browses it; `kelp diff ...` or a ref shows changes
@@ -1736,6 +1792,7 @@ fn main() -> Result<()> {
         anyhow::bail!("kelp draws its window on a terminal, and this is not one. For scripts there are kelp note and kelp hook: see kelp --help");
     }
     let store = notes::Store::open_or_empty(std::path::Path::new("."));
+    let notes_file = store.path.clone();
     let hl = syntax::Highlighter::new();
     let tints = style::Tints::detect_cached();
 
@@ -1771,6 +1828,7 @@ fn main() -> Result<()> {
         store,
         state: git::RepoState::default(),
         recent: vec![],
+        agents: agents::Watch::new(&notes_file),
         stashes: vec![],
         git_hover: None,
         file_log: None,
@@ -1820,6 +1878,7 @@ fn main() -> Result<()> {
         shared_file: Default::default(),
     };
     settings::load(&mut app);
+    settings::remember_folder(&root.unwrap_or(start_dir.to_string_lossy().into_owned()));
     let loaded = app.reload();
     // with no folder given, open on the changes when there are any
     app.view = view.unwrap_or(if in_git && !app.diff.files.is_empty() { View::Changes } else { View::Files });

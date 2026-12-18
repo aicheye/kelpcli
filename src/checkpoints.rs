@@ -60,6 +60,12 @@ pub fn snapshot(dir: &Path) -> Result<String> {
     git(dir, None, &["commit-tree", "--no-gpg-sign", &tree, "-m", "now"])
 }
 
+/// How many files differ now from checkpoint `c`, new and removed ones included.
+pub fn changed_since(dir: &Path, c: &str) -> Result<usize> {
+    let now = snapshot_tree(dir)?;
+    Ok(git(dir, None, &["diff", "--name-only", "-z", c, &now])?.split('\0').filter(|f| !f.is_empty()).count())
+}
+
 /// Saves a checkpoint named after `message`, the prompt's first line.
 pub fn create(dir: &Path, message: &str) -> Result<String> {
     let tree = snapshot_tree(dir)?;
