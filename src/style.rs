@@ -74,17 +74,20 @@ pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize
     for row in 0..h {
         let (a, b) = (row * n / h, ((row + 1) * n).div_ceil(h).min(n));
         let here = marks.get(a..b.max(a)).unwrap_or(&[]);
-        // changed over added, when a row stands for several lines; removed lines
-        // show beside either, as the red left half of the cell
+        // changed over added, when a row stands for several lines. Removed lines show where
+        // nothing else changed, as the thin red foot of the gutter: they take no room in the file
         let bar = [2u8, 4, 1].into_iter().find(|k| here.contains(k)).map(|k| mark_cells(k)[0].1);
         let removed = here.iter().any(|k| matches!(k, 3 | 4));
-        let mut st = Style::new().fg(bar.unwrap_or(if removed { DEL } else { GREY }));
-        if bar.is_some() && removed {
-            st = st.bg(DEL);
-        } else if thumb.contains(&row) {
-            st = st.bg(THUMB);
-        }
-        buf[(x, y + row as u16)].set_symbol(if bar.is_some() || removed { "▐" } else { " " }).set_style(st);
+        let on_thumb = thumb.contains(&row);
+        let (sign, colour) = match bar {
+            Some(c) => ("▐", c),
+            None if removed => ("▂", DEL),
+            // outside the lighter part, what is under the bar stays: the border of a list's box
+            None if !on_thumb => continue,
+            None => (" ", GREY),
+        };
+        let st = Style::new().fg(colour);
+        buf[(x, y + row as u16)].set_symbol(sign).set_style(if on_thumb { st.bg(THUMB) } else { st });
     }
     if hot {
         hover(buf, ratatui::layout::Rect { x, y, width: 1, height: h as u16 });

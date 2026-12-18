@@ -695,8 +695,16 @@ impl App {
 
     /// Asks a yes/no question in a small box at the item it is about.
     pub fn ask(&mut self, question: String, a: Act) {
-        let yes = question.split(['?', ' ']).next().unwrap_or("Yes").to_string();
-        let yes = if yes == "Move" { "Move to trash".to_string() } else { yes };
+        // the yes row says what yes does: the first word of the sentence that asks
+        let asked = question.split('?').next().unwrap_or_default().rsplit(". ").next().unwrap_or_default();
+        let yes = match asked.split(' ').next().unwrap_or_default() {
+            "Move" => "Move to trash",
+            "Force" => "Force delete",
+            "Carry" => "Carry them over",
+            "Stash" => "Stash and pull",
+            "" => "Yes",
+            verb => verb,
+        };
         let at = self.anchor();
         let items = vec![item(yes, "enter", Act::Confirmed(Box::new(a))), item("Cancel", "esc", Act::Nothing)];
         self.picker = Some(Picker::menu(items, at.x, at.y).titled(format!(" {question} ")));
@@ -789,8 +797,11 @@ impl App {
                 self.job = Some((jobs::Job::git("Committing", &["commit", "-m", &text]), "Committed".into()));
             }
             InputKind::Amend => {
+                // an unchanged first line keeps the whole message, its other lines too
+                let same = git::git(&["log", "-1", "--format=%s"]).is_ok_and(|s| s.trim() == text);
                 let text = text.to_string();
-                self.job = Some((jobs::Job::git("Amending", &["commit", "--amend", "-m", &text]), "Amended".into()));
+                let args: &[&str] = if same { &["commit", "--amend", "--no-edit"] } else { &["commit", "--amend", "-m", &text] };
+                self.job = Some((jobs::Job::git("Amending", args), "Amended".into()));
             }
             _ => {}
         }
@@ -896,7 +907,8 @@ impl App {
                 inp.text = chars[..a].iter().chain(&chars[inp.pos..]).collect();
                 inp.pos = a;
             }
-            KeyCode::Char(c) => {
+            // a letter with ctrl or alt held is a command, not text
+            KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::CONTROL) == k.modifiers.contains(KeyModifiers::ALT) => {
                 let b = byte(&inp.text, inp.pos);
                 inp.text.insert(b, c);
                 inp.pos += 1;
@@ -931,7 +943,7 @@ impl App {
             InputKind::NewWorktree => "New branch in a new worktree".into(),
             InputKind::Commit { all: false } => format!("Commit {}", plural(self.state.staged, "staged file")),
             InputKind::Commit { all: true } => format!("Nothing staged: commit all {}", plural(self.state.changed, "change")),
-            InputKind::Amend => "Amend last commit".into(),
+            InputKind::Amend => "Amend last commit: enter keeps this message".into(),
             InputKind::Filter => "Filter".into(),
             InputKind::Create => {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -1102,8 +1114,9 @@ impl App {
         keys.push((if self.view == View::Edit && e.is_some_and(|e| e.typing) { "ctrl+p" } else { "?" }, "all keys"));
         let bold = Style::new().add_modifier(ratatui::style::Modifier::BOLD);
         let mut spans = vec![Span::styled(format!(" {mode} "), style::selected().add_modifier(ratatui::style::Modifier::BOLD)), Span::raw(" ")];
-        // the right side: what git would commit, and whether Claude is connected
-        let mut right = vec![];
+        // the right side: what git would commit, and whether Claude is connected.
+        // Each part has a rank: on a narrow bar the highest ranks go first
+        let mut right: Vec<(u8, Vec<Span>)> = vec![];
         // in a file: the lines it adds and removes, which the bars beside the text mark
         let lines = e.filter(|_| self.view == View::Edit).and_then(|e| e.delta);
         if let Some(counts) = lines {
@@ -1111,57 +1124,78 @@ impl App {
             let parts: Vec<(usize, &str, ratatui::style::Color)> =
                 counts.into_iter().zip([("added", style::ADD), ("changed", style::MOD), ("removed", style::DEL)]).filter(|(n, _)| *n > 0).map(|(n, (w, c))| (n, w, c)).collect();
             if parts.is_empty() {
-                right.push(Span::styled("no changes in this file", style::chrome()));
-            }
-            for (i, (n, word, c)) in parts.into_iter().enumerate() {
-                let count = if i == 0 { plural(n, "line") } else { format!("  {n}") };
-                right.push(Span::styled(format!("{count} {word}"), Style::new().fg(c)));
+                right.push((5, vec![Span::styled("no changes in this file", style::chrome())]));
+            } else {
+                let count = |i: usize, n: usize| if i == 0 { plural(n, "line") } else { format!("  {n}") };
+                right.push((2, parts.into_iter().enumerate().map(|(i, (n, word, c))| Span::styled(format!("{} {word}", count(i, n)), Style::new().fg(c))).collect()));
             }
         } else if self.in_git {
             let st = &self.state;
             // counts of files, in the words and colours of the git pane's headings
             if st.conflicts + st.staged + st.changed == 0 {
-                right.push(Span::styled("no changes", style::chrome()));
+                right.push((5, vec![Span::styled("no changes", style::chrome())]));
             }
             if st.conflicts > 0 {
-                right.push(Span::styled(format!("{}  ", plural(st.conflicts, "conflict")), Style::new().fg(style::DEL)));
+                right.push((0, vec![Span::styled(plural(st.conflicts, "conflict"), Style::new().fg(style::DEL))]));
             }
             if st.staged > 0 {
-                right.push(Span::styled(format!("✓ {} staged  ", plural(st.staged, "file")), bold));
+                right.push((2, vec![Span::styled(format!("✓ {} staged", plural(st.staged, "file")), bold)]));
             }
             if st.changed > 0 {
-                right.push(Span::styled(format!("{} changed", plural(st.changed, "file")), Style::new().fg(style::MOD)));
+                right.push((2, vec![Span::styled(format!("{} changed", plural(st.changed, "file")), Style::new().fg(style::MOD))]));
             }
         }
         if !self.stashes.is_empty() {
-            right.push(Span::styled(format!("  ≡{} stashed", self.stashes.len()), Style::new().fg(style::STASH)));
+            right.push((4, vec![Span::styled(format!("≡{} stashed", self.stashes.len()), Style::new().fg(style::STASH))]));
         }
         // shown only while one works: its stop is a toast
         if let Some(s) = self.agents.status() {
-            right.push(Span::styled(format!("  {s}"), bold));
+            right.push((1, vec![Span::styled(s, bold)]));
         }
         if self.ide.as_ref().is_some_and(|i| i.clients() > 0) {
-            right.push(Span::styled("  ⧉ Claude", style::chrome()));
+            right.push((6, vec![Span::styled("⧉ Claude", style::chrome())]));
         }
-        right.push(Span::raw(" "));
-        let rw: usize = right.iter().map(|s| s.content.chars().count()).sum();
-        let mut used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        let room = (r.width as usize).saturating_sub(rw + 1);
-        // keys that do not fit are dropped from the end; the last one, "all keys", always shows
+        use unicode_width::UnicodeWidthStr;
+        let wide = |spans: &[Span]| spans.iter().map(|s| s.content.width()).sum::<usize>();
+        // the mode and the last key, "all keys", always show
         let last = keys.len() - 1;
-        let width = |(k, label): &(&str, &str)| k.chars().count() + label.chars().count() + 3;
-        let kept = width(&keys[last]);
+        let mut room = (r.width as usize).saturating_sub(wide(&spans) + keys[last].0.width() + 1 + keys[last].1.width() + 1);
+        // then what the repository and the agent are doing, most important first; a part
+        // that does not fit is left out. Each is two spaces from what is left of it
+        let mut by_rank: Vec<usize> = (0..right.len()).collect();
+        by_rank.sort_by_key(|&i| right[i].0);
+        let mut kept = vec![false; right.len()];
+        let mut fit = |ranks: std::ops::Range<u8>, room: &mut usize| {
+            for &i in by_rank.iter().filter(|&&i| ranks.contains(&right[i].0)) {
+                let w = wide(&right[i].1) + 2;
+                if w <= *room {
+                    (kept[i], *room) = (true, *room - w);
+                }
+            }
+        };
+        fit(0..3, &mut room);
+        // then the keys that still fit
         for (i, (k, label)) in keys.into_iter().enumerate() {
-            let w = width(&(k, label));
-            if used + w + kept > room && i != last {
+            let w = k.width() + label.width() + 4;
+            if i != last && w > room {
                 continue;
             }
             spans.push(Span::styled(k, bold));
             spans.push(Span::styled(format!(" {label}   "), style::chrome()));
-            used += w;
+            if i != last {
+                room -= w;
+            }
         }
+        // and last what is good to know: stashes, "no changes", Claude
+        fit(3..u8::MAX, &mut room);
+        let mut shown = vec![];
+        for (_, part) in right.into_iter().zip(kept).filter(|(_, k)| *k).map(|(p, _)| p) {
+            shown.push(Span::raw("  "));
+            shown.extend(part);
+        }
+        shown.push(Span::raw(" "));
         Line::from(spans).render(r, buf);
-        Line::from(right).right_aligned().render(r, buf);
+        Line::from(shown).right_aligned().render(r, buf);
     }
 
     /// A short note in the top-right corner, for results and errors.
@@ -1245,7 +1279,7 @@ impl App {
             Picked::Run(a) => {
                 self.picker = None;
                 // a menu about the previewed item keeps the preview behind it
-                let menu = matches!(a, Act::CheckpointMenu(_) | Act::CommitMenu(_) | Act::StashMenu(_));
+                let menu = matches!(a, Act::CheckpointMenu(_) | Act::CommitMenu(_) | Act::StashMenu(_) | Act::ResetMenu(_));
                 let from = if menu { None } else { self.picker_from.take() };
                 let previewed = from.as_ref().is_some_and(|f| *f != self.args);
                 if let Some(from) = &from {

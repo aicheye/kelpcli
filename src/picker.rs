@@ -184,6 +184,8 @@ impl Picker {
 
     pub fn key(&mut self, k: KeyEvent) -> Picked {
         let page = (self.area.height as usize).saturating_sub(3).max(1);
+        let ctrl = k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(crossterm::event::KeyModifiers::ALT);
         match k.code {
             KeyCode::Esc => return Picked::Close,
             KeyCode::Enter => return self.pick(self.sel, false),
@@ -195,12 +197,26 @@ impl Picker {
             KeyCode::PageUp => self.select(self.sel.saturating_sub(page)),
             KeyCode::Home if self.query.is_empty() => self.select(0),
             KeyCode::End if self.query.is_empty() => self.select(usize::MAX),
+            // ctrl+backspace deletes a word; terminals send it as that, as ctrl+w or as ctrl+h
+            KeyCode::Backspace | KeyCode::Char('w' | 'h') if ctrl || (alt && k.code == KeyCode::Backspace) => {
+                let kept = self.query.trim_end();
+                let cut = kept.rfind(' ').map_or(0, |i| i + 1);
+                self.query.truncate(cut);
+                self.select(0);
+                self.moved = true;
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.query.clear();
+                self.select(0);
+                self.moved = true;
+            }
             KeyCode::Backspace => {
                 self.query.pop();
                 self.select(0);
                 self.moved = true;
             }
-            KeyCode::Char(c) if self.at.is_none() => {
+            // a letter with ctrl or alt held is a command, not text
+            KeyCode::Char(c) if self.at.is_none() && (ctrl == alt) => {
                 self.query.push(c);
                 self.sel = usize::MAX;
                 self.select(0);
@@ -313,5 +329,26 @@ impl Picker {
             Line::from(spans).render(r, buf);
             Line::from(Span::styled(format!("{} ", it.hint), style::chrome())).right_aligned().render(r, buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn ctrl_backspace_deletes_a_word_in_the_filter() {
+        let mut p = super::Picker::new("", vec![]);
+        let press = |p: &mut super::Picker, code, mods| drop(p.key(KeyEvent::new(code, mods)));
+        // the three forms terminals send for ctrl+backspace
+        for word_delete in [(KeyCode::Char('w'), KeyModifiers::CONTROL), (KeyCode::Char('h'), KeyModifiers::CONTROL), (KeyCode::Backspace, KeyModifiers::CONTROL)] {
+            p.query = "new branch".into();
+            press(&mut p, word_delete.0, word_delete.1);
+            assert_eq!(p.query, "new ");
+        }
+        // a letter with ctrl held types nothing
+        press(&mut p, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        press(&mut p, KeyCode::Char('w'), KeyModifiers::NONE);
+        assert_eq!(p.query, "new w");
     }
 }

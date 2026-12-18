@@ -343,7 +343,8 @@ impl App {
             let cursor = focused && y == self.git_sel;
             // with the keys here, only the cursor row is filled; a bar marks what the diff shows
             let fill = |here: bool| if cursor { style::selected() } else if here && !focused { Style::new().bg(style::SEL) } else { Style::new() };
-            let bar = |here: bool| Span::styled(if here && focused && !cursor { "▎ " } else { "  " }, style::chrome());
+            // not in the moment before the diff follows the cursor: the bar would flash on the row just left
+            let bar = |here: bool| Span::styled(if here && focused && !cursor && !self.pane_preview { "▎ " } else { "  " }, style::chrome());
             // the row's text on the left, cut to leave room for what is on the right
             let draw = |buf: &mut Buffer, st: Style, left: Vec<Span>, right: Vec<Span>| {
                 buf.set_style(r, st);

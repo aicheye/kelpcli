@@ -17,7 +17,6 @@ pub enum Act {
     Commit,
     CommitInEditor,
     Amend,
-    AmendKeepMessage,
     Push,
     Pull,
     Fetch,
@@ -37,6 +36,8 @@ pub enum Act {
     CherryPick(String),
     Revert(String),
     Reset(String, &'static str),
+    /// asks what a reset does with the changes
+    ResetMenu(String),
     Checkout(String),
     Stash,
     StashPop,
@@ -147,9 +148,8 @@ pub enum Act {
     OpenFolder(String),
 }
 
-/// The command palette: every action with its key.
-/// The command palette: what you can do here first, then the repository
-/// actions that work on every tab (capital letters), then moving around.
+/// The command palette: this tab's actions, the repository's, then moving around.
+/// One row per thing: its other actions are in its own list. Opposite keys share a row.
 pub fn palette(app: &App) -> Vec<Item> {
     let mut v = Vec::new();
     match app.view {
@@ -160,8 +160,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Find", "ctrl+f", Act::Find),
             item("Replace in this file, or in the selected lines", "ctrl+r", Act::Replace),
             item("Go to line", "ctrl+g", Act::GoToLine),
-            item("Add a cursor on the line above", "ctrl+alt+up", Act::AddCursor(-1)),
-            item("Add a cursor on the line below", "ctrl+alt+down", Act::AddCursor(1)),
+            item("Add a cursor on the line above or below", "ctrl+alt+up or down", Act::AddCursor(1)),
             item("Blame: who last changed each line", "esc b", Act::Blame),
             item("New file or folder (end with /)", "", Act::Create),
         ]),
@@ -173,6 +172,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             if let Some(c) = app.commit() {
                 v.extend(commit_items(&c));
             }
+            let folded = app.diff.cursor_target().is_some_and(|(f, _)| app.diff.is_folded(f));
             v.extend([
                 item("Stage or unstage hunk", "s", Act::Stage),
                 item("Stage or unstage whole file", "a", Act::StageFile),
@@ -181,26 +181,25 @@ pub fn palette(app: &App) -> Vec<Item> {
                 item("Add note", "c", Act::Note),
                 item("Open in editor", "e", Act::Edit),
                 item("Find in the diff", "/", Act::Find),
+                item("Next or previous match", "n or N", Act::Key('n')),
                 item("Select lines", "v", Act::Mark),
                 item("Copy selected lines", "y", Act::Copy),
-                item("Unstage all", "", Act::UnstageAll),
-                item("Fold file", "left", Act::Fold(true)),
-                item("Unfold file", "right", Act::Fold(false)),
+            ]);
+            if app.state.staged > 0 {
+                v.push(item("Unstage all", "", Act::UnstageAll));
+            }
+            v.extend([
+                item("Fold or unfold file", "left or right", Act::Fold(!folded)),
                 item("Fold or unfold all files", "=", Act::FoldAll),
                 item("Two columns or one", "|", Act::ToggleView),
                 item("Hide or show whitespace changes", "", Act::ToggleSpace),
                 item("Show or hide git pane", "ctrl+b", Act::ToggleFiles),
                 item("New file or folder (end with /)", "", Act::Create),
                 item("Working tree", "alt+home", Act::WorkingTree),
-                item("Next hunk", "]", Act::Key(']')),
-                item("Previous hunk", "[", Act::Key('[')),
-                item("Next file", "}", Act::Key('}')),
-                item("Previous file", "{", Act::Key('{')),
-                item("First row", "g", Act::Key('g')),
-                item("Last row", "G", Act::Key('G')),
+                item("Next or previous hunk", "] or [", Act::Key(']')),
+                item("Next or previous file", "} or {", Act::Key('}')),
+                item("First or last row", "g or G", Act::Key('g')),
                 item("Page down", "space", Act::Key(' ')),
-                item("Next match", "n", Act::Key('n')),
-                item("Previous match", "N", Act::Key('N')),
                 item("Git pane or diff", "tab", Act::Key('\t')),
             ]);
         }
@@ -208,41 +207,44 @@ pub fn palette(app: &App) -> Vec<Item> {
     if app.in_git {
         v.extend([
             item("Commit", "C", Act::Commit),
+            item("Commit in your editor", "", Act::CommitInEditor),
+            item("Amend last commit", "", Act::Amend),
             item("Stage all", "A", Act::StageAll),
             item("Push", "P", Act::Push),
             item("Pull (update)", "U", Act::Pull),
             item("Fetch", "F", Act::Fetch),
-            item("Branches", "B", Act::Branches),
-            item("New branch", "", Act::NewBranch),
-            item("Worktrees", "W", Act::Worktrees),
-            item("New branch in a new worktree", "", Act::NewWorktree),
+            item("Branches: switch, new, merge, delete", "B", Act::Branches),
+            item("Worktrees: open, new, remove", "W", Act::Worktrees),
             item("Log", "L", Act::Log),
             item("History of this file", "H", Act::FileLog),
             item("Stash changes", "S", Act::Stash),
-            item("Pop stash", "", Act::StashPop),
-            item("Stashes", "", Act::Stashes),
-            item("Checkpoints (one per agent prompt)", "K", Act::Checkpoints),
-            item("Notes", "", Act::Notes),
-            item("Add the pull request's review comments as notes", "", Act::PullRequestNotes),
+        ]);
+        // nothing to pop or list without a stash
+        if !git::stashes().is_empty() {
+            v.push(item("Pop stash", "", Act::StashPop));
+            v.push(item("Stashes: show, apply, drop", "", Act::Stashes));
+        }
+        v.extend([
+            item("Checkpoints: one per agent prompt, or save one now", "K", Act::Checkpoints),
             item("Rewind: restore files to before the last prompt", "", Act::Rewind),
-            item("Save a checkpoint now", "", Act::NewCheckpoint),
-            item("Commit in editor", "", Act::CommitInEditor),
-            item("Amend last commit", "", Act::Amend),
-            item("Amend last commit, keep message", "", Act::AmendKeepMessage),
+            item("Notes, and review comments from the pull request", "", Act::Notes),
         ]);
     }
-    v.extend([
-        item("Search in all files", "", Act::Search),
-        item("Open folder: recent ones first", "", Act::Folders),
-        item("Files", "1", Act::Mode(View::Files)),
-        item("Changes", "2", Act::Mode(View::Changes)),
-    ]);
-    if app.editor.is_some() {
+    v.extend([item("Search in all files", "", Act::Search), item("Open folder: recent ones first", "", Act::Folders)]);
+    // the other tabs: the one that is open needs no row
+    if app.view != View::Files {
+        v.push(item("Files", "1", Act::Mode(View::Files)));
+    }
+    if app.view != View::Changes {
+        v.push(item("Changes", "2", Act::Mode(View::Changes)));
+    }
+    if app.editor.is_some() && app.view != View::Edit {
         v.push(item("Editor", "3", Act::Mode(View::Edit)));
     }
+    // in Files esc goes up a folder, so back is alt+left there
+    let back = if app.view == View::Files { "alt+left or alt+right" } else { "esc or alt+right" };
     v.extend([
-        item("Back", "esc", Act::Back),
-        item("Forward", "alt+right", Act::Forward),
+        item("Back or forward", back, Act::Back),
         item("Reload", "F5", Act::Reload),
         item("Quit", "q", Act::Quit),
     ]);
@@ -256,9 +258,7 @@ pub fn commit_items(c: &str) -> Vec<Item> {
         item(format!("Cherry-pick {short} onto this branch"), "", Act::CherryPick(c.into())),
         item(format!("Revert {short}"), "", Act::Revert(c.into())),
         item(format!("Check out {short}"), "", Act::Checkout(c.into())),
-        item(format!("Reset to {short}, keep changes"), "", Act::Reset(c.into(), "--mixed")),
-        item(format!("Reset to {short}, keep them staged"), "", Act::Reset(c.into(), "--soft")),
-        item(format!("Reset to {short}, drop changes"), "", Act::Reset(c.into(), "--hard")),
+        item(format!("Reset to {short}: keep or drop changes"), "", Act::ResetMenu(c.into())),
     ]
 }
 
@@ -634,7 +634,6 @@ impl App {
                 let msg = git::git(&["log", "-1", "--format=%s"])?.trim().to_string();
                 self.start_input(InputKind::Amend, msg);
             }
-            Act::AmendKeepMessage => self.job("Amending", "Amended", &["commit", "--amend", "--no-edit"]),
             Act::Push => {
                 if !self.state.remote {
                     bail!("This repository has no remote to push to");
@@ -931,6 +930,15 @@ impl App {
             Act::CherryPick(c) => self.job("Cherry-picking", "Cherry-picked", &["cherry-pick", &c]),
             Act::Revert(c) => self.job("Reverting", "Reverted", &["revert", "--no-edit", &c]),
             Act::Checkout(c) => git::run(&["switch", "--detach", &c])?,
+            Act::ResetMenu(c) => {
+                let short: String = c.chars().take(7).collect();
+                let items = vec![
+                    item("Keep changes", "", Act::Reset(c.clone(), "--mixed")),
+                    item("Keep changes, staged", "", Act::Reset(c.clone(), "--soft")),
+                    item("Drop changes", "", Act::Reset(c.clone(), "--hard")),
+                ];
+                self.picker = Some(Picker::new(format!("Reset to {short}"), items));
+            }
             Act::Reset(ref c, mode) => {
                 if mode == "--hard" && !confirmed {
                     return ask(self, format!("Reset to {c} and drop all changes?"), a.clone());
@@ -983,14 +991,14 @@ impl App {
             Act::ShowStash(s) => self.navigate(vec![format!("{s}^"), s])?,
             Act::Checkpoints => {
                 let here = std::path::Path::new(".");
-                let items: Vec<Item> = crate::checkpoints::list(here)
-                    .into_iter()
-                    .map(|(c, prompt, when)| item(prompt, when, Act::ShowCheckpoint(c.clone())).more(Act::CheckpointMenu(c)))
-                    .collect();
-                if items.is_empty() {
-                    bail!("No checkpoints yet. One is saved each time you send Claude Code a prompt in this repository");
-                }
-                self.picker = Some(Picker::new("Checkpoints: changes after each prompt", items).preview().footer("enter: what it changed | →: restore files to before it"));
+                let mut items = vec![item("Save a checkpoint now", "", Act::NewCheckpoint)];
+                items.extend(
+                    crate::checkpoints::list(here).into_iter().map(|(c, prompt, when)| item(prompt, when, Act::ShowCheckpoint(c.clone())).more(Act::CheckpointMenu(c))),
+                );
+                let none = if items.len() == 1 { "No checkpoints yet. One is saved each time you send an agent a prompt here" } else { "" };
+                // opens on the newest checkpoint, as before the first row was added
+                let picker = Picker::new("Checkpoints: changes after each prompt", items).preview().at_row(1).placeholder(none);
+                self.picker = Some(picker.footer("enter: what it changed | →: restore files to before it"));
                 self.picker_from = Some(self.args.clone());
             }
             Act::NewCheckpoint => {
@@ -1066,7 +1074,8 @@ impl App {
             Act::Notes => {
                 // one row per thread: where it is, what it says, who has answered
                 let notes = &self.store.notes;
-                let items: Vec<Item> = notes
+                let mut items = vec![item("Add the review comments of this branch's pull request", "", Act::PullRequestNotes)];
+                let threads = notes
                     .iter()
                     .filter(|n| n.parent.is_none())
                     .map(|n| {
@@ -1077,12 +1086,10 @@ impl App {
                             r => format!("{}, {r} replies", n.author),
                         };
                         item(format!("{}  {}", n.place(), n.body), hint, Act::GoNote(n.id.clone()))
-                    })
-                    .collect();
-                if items.is_empty() {
-                    bail!("No notes yet. In Changes, c adds one on the line under the cursor");
-                }
-                self.picker = Some(Picker::new("Notes", items).footer("Go to: enter"));
+                    });
+                items.extend(threads);
+                let none = if items.len() == 1 { "No notes yet. In Changes, c adds one on the line under the cursor" } else { "" };
+                self.picker = Some(Picker::new("Notes", items).at_row(1).placeholder(none).footer("Go to: enter"));
                 return Ok(());
             }
             Act::GoNote(id) => {

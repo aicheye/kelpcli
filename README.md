@@ -102,8 +102,13 @@ folder in Files is in; in the editor they are the lines of the open file.
 With the mouse, anything a click acts on gets a lighter background under the
 pointer, and small buttons (`+`, `▾`) swap their colours.
 
-These are in the list under `?` (type a few letters, then enter) and have no
-key yet:
+The list under `?` has one row per thing. What else you can do with branches,
+worktrees, stashes, checkpoints or notes is in that thing's own list: a new
+branch is the first row of Branches, "Save a checkpoint now" the first row of
+Checkpoints. Two keys that go opposite ways share a row ("Next or previous
+hunk"). In the list, as in every text box, `ctrl+backspace` deletes a word.
+
+These are in the list (type a few letters, then enter) and have no key yet:
 
 - **Search in all files**: every line that holds a text, tracked or not.
   Enter opens the file on the match; searching again returns to the same row.
@@ -145,7 +150,7 @@ every agent.
   pull request on GitHub that are not resolved as notes, one note per
   thread, so the next prompt hands them to the agent. `kelp pr 12` reads
   pull request 12. Running it again adds only new threads. It needs the
-  `gh` command, and is also in the list under `?`.
+  `gh` command. In kelp it is the first row of the list `?` then "Notes" opens.
 
 In Claude Code, `/ide` with kelp picked also shares the selection directly.
 
