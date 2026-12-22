@@ -691,8 +691,13 @@ impl App {
                         continue;
                     }
                     let remote = full.starts_with("refs/remotes/");
-                    // ahead and behind its upstream, as ↑2 ↓1
-                    let track = track.replace("ahead ", "↑").replace("behind ", "↓").replace(", ", " ");
+                    // ahead and behind its upstream, in the words of the top bar
+                    let said = |t: &str| match t.split_once(' ') {
+                        Some(("ahead", n)) => crate::to_push(n.parse().unwrap_or(0)),
+                        Some(("behind", n)) => crate::to_pull(n.parse().unwrap_or(0)),
+                        _ => t.to_string(),
+                    };
+                    let track = track.split(", ").map(said).collect::<Vec<_>>().join("  ");
                     let mut label = name.to_string();
                     if head == "*" {
                         label += "  (current)";

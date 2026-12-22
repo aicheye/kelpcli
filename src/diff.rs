@@ -9,6 +9,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
+/// The button that adds a note on a line. A word, since + already marks added lines.
+pub const NOTE_BUTTON: &str = "[note]";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Unified,
@@ -77,7 +80,7 @@ pub struct Diff {
     pub anchor: Option<usize>,
     /// the selection came from v, so moving extends it instead of ending it
     pub visual: bool,
-    /// the row under the mouse and whether on the left column, for the [+] button
+    /// the row under the mouse and whether on the left column, for the note button
     pub hover: Option<(usize, bool)>,
 }
 
@@ -1042,7 +1045,7 @@ impl Diff {
             }
             // a button that adds a note on this line, as in hunk
             if let Some((x, _)) = self.plus_at(i) {
-                buf.set_string(r.x + x, r.y, "[+]", style::chrome());
+                buf.set_string(r.x + x, r.y, NOTE_BUTTON, style::chrome());
             }
         }
     }
@@ -1158,7 +1161,7 @@ impl Diff {
         Some((self.files[f].path.clone(), first, last, text.join("\n")))
     }
 
-    /// Where the [+] button for adding a note is drawn on row `i`: the
+    /// Where the button that adds a note is drawn on row `i`: the
     /// right end of the side, for the cursor row and the row under the mouse.
     pub fn plus_at(&self, i: usize) -> Option<(u16, bool)> {
         if !matches!(self.rows.get(i), Some(Row::Line(..) | Row::Pair(..))) {
@@ -1170,9 +1173,10 @@ impl Diff {
             _ => return None,
         };
         let w = self.width;
+        let room = NOTE_BUTTON.len() as u16 + 1;
         let x = match (self.shown(), left) {
-            (Mode::Split, true) => self.half().saturating_sub(4),
-            _ => w.saturating_sub(4),
+            (Mode::Split, true) => self.half().saturating_sub(room),
+            _ => w.saturating_sub(room),
         };
         // only on a side that has a line
         if let Some(Row::Pair(_, _, a, b)) = self.rows.get(i)

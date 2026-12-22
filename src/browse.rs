@@ -614,10 +614,14 @@ impl Browse {
             }
         });
         let size = if e.dir { String::new() } else { human_size(e.size) };
-        let marked = if self.marked.is_empty() { String::new() } else { format!("{} selected  ", self.marked.len()) };
+        let marked = match self.marked.len() {
+            0 => String::new(),
+            1 => "1 item selected  ".to_string(),
+            n => format!("{n} items selected  "),
+        };
         // a filter that was kept with enter stays named here while it hides files
         let filter = if self.filter.is_empty() { String::new() } else { format!("filter: {}  ", self.filter) };
-        format!("{filter}{marked}{size}  {}  {}/{}", when.unwrap_or_default(), self.sel + 1, self.entries.len())
+        format!("{filter}{marked}{size}  {}  {} of {}", when.unwrap_or_default(), self.sel + 1, self.entries.len())
     }
 }
 

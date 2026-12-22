@@ -104,7 +104,7 @@ colour. The counts at the bottom right are files, of the repository the
 folder in Files is in; in the editor they are the lines of the open file.
 
 With the mouse, anything a click acts on gets a lighter background under the
-pointer, and small buttons (`+`, `▾`) swap their colours.
+pointer, and the buttons (`[stage]`, `[note]`, `▾`) swap their colours.
 
 The list under `?` has one row per thing. What else you can do with branches,
 worktrees, stashes, checkpoints or notes is in that thing's own list: a new
