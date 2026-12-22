@@ -29,7 +29,7 @@ const MAX_UNTRACKED: u64 = 50 << 20;
 /// The working tree of `dir` as a tree object, built in a separate index
 /// so the real one is not touched. That index is kept between calls: its
 /// file stat cache lets `add -A` read only files that changed.
-fn snapshot_tree(dir: &Path) -> Result<String> {
+pub fn snapshot_tree(dir: &Path) -> Result<String> {
     let gd = PathBuf::from(git(dir, None, &["rev-parse", "--absolute-git-dir"])?);
     let tmp = gd.join("kelp/checkpoint-index");
     if !tmp.exists() {

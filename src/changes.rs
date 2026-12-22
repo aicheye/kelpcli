@@ -13,9 +13,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
 
-/// How wide the diff's note button is.
-const NOTE_W: u16 = crate::diff::NOTE_BUTTON.len() as u16;
-
 /// One row of the git pane.
 #[derive(Clone, PartialEq)]
 pub enum GitRow {
@@ -213,10 +210,10 @@ impl App {
                 At::File(Section::Commit) | At::Hunk(Section::Commit) if lines => vec![("d", "revert lines"), ("y", "copy")],
                 At::Note => vec![("c", "reply"), ("d", "delete")],
                 At::File(Section::Conflicts) | At::Hunk(Section::Conflicts) => vec![("e", "edit"), ("s", "mark resolved")],
-                At::File(Section::Staged) | At::Hunk(Section::Staged) => vec![("s", "unstage hunk"), ("a", "unstage file"), ("C", "commit")],
-                At::File(Section::Changes) | At::Hunk(Section::Changes) => vec![("s", "stage hunk"), ("a", "stage file"), ("d", "discard"), ("c", "note")],
-                At::Hunk(Section::Commit) => vec![("d", "revert hunk"), ("c", "note"), ("]", "next hunk"), ("esc", "back")],
-                At::File(Section::Commit) => vec![("c", "note"), ("]", "next hunk"), ("esc", "back")],
+                At::File(Section::Staged) | At::Hunk(Section::Staged) => vec![("s", "unstage hunk"), ("a", "unstage file"), ("f", "read, next file"), ("C", "commit")],
+                At::File(Section::Changes) | At::Hunk(Section::Changes) => vec![("s", "stage hunk"), ("a", "stage file"), ("f", "read, next file"), ("d", "discard"), ("c", "note")],
+                At::Hunk(Section::Commit) => vec![("f", "read, next file"), ("d", "revert hunk"), ("c", "note"), ("esc", "back")],
+                At::File(Section::Commit) => vec![("f", "read, next file"), ("]", "next hunk"), ("esc", "back")],
                 At::Nothing => vec![],
             }
         };
@@ -280,8 +277,8 @@ impl App {
             let (i, col) = (self.diff.scroll + (my - self.diff_area.y) as usize, mx - self.diff_area.x);
             if self.diff.name_at(my - self.diff_area.y).is_some() && col < 2 {
                 style::lit(buf, Rect { x: self.diff_area.x, y: my, width: 2, height: 1 });
-            } else if let Some((x, _)) = self.diff.plus_at(i).filter(|&(x, _)| col >= x && col < x + NOTE_W) {
-                style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: NOTE_W, height: 1 });
+            } else if let Some((x, w)) = self.diff.button_at(i).map(|(x, name, _)| (x, name.len() as u16)).filter(|&(x, w)| col >= x && col < x + w) {
+                style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: w, height: 1 });
             }
         }
         // the old and new sides have no line between them: one shows where the mouse can drag it
@@ -292,7 +289,7 @@ impl App {
             }
         }
         if self.diff.files.is_empty() {
-            let msg = if self.args.is_empty() { " No changes. Everything is committed." } else { " No differences" };
+            let msg = if self.args.is_empty() { " No changes. Everything is committed." } else { if self.is_review() { " Nothing new since you read it" } else { " No differences" } };
             Line::styled(msg, style::chrome()).render(self.diff_area, buf);
         }
     }
@@ -661,6 +658,78 @@ impl App {
         }
     }
 
+    /// Whether the diff shows what is new since the user read each file.
+    pub fn is_review(&self) -> bool {
+        !self.args.is_empty() && self.review.as_ref() == Some(&self.args)
+    }
+
+    /// Runs `change`, which can fold or unfold files. A file folded in the working tree counts as
+    /// read in the version on screen, and one unfolded does not.
+    pub fn folding(&mut self, change: impl FnOnce(&mut crate::diff::Diff)) -> Result<()> {
+        // in another commit a fold is only a fold
+        if !self.args.is_empty() && !self.is_review() {
+            change(&mut self.diff);
+            return Ok(());
+        }
+        let (before, _) = self.diff.files_read();
+        change(&mut self.diff);
+        let (after, _) = self.diff.files_read();
+        let (mut now, not): (Vec<String>, Vec<String>) = (after.difference(&before).cloned().collect(), before.difference(&after).cloned().collect());
+        if now.is_empty() && not.is_empty() {
+            return Ok(());
+        }
+        // written after the diff was loaded: what is on disk is not what was on screen
+        let newer = |p: &String| std::fs::symlink_metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t >= self.loaded_at);
+        let late: Vec<String> = now.iter().filter(|p| newer(p)).cloned().collect();
+        now.retain(|p| !late.contains(p));
+        self.read.mark(&now)?;
+        self.read.unmark(&not)?;
+        if !late.is_empty() {
+            self.diff.folded.retain(|(_, p), _| !late.contains(p));
+            self.reload()?;
+            self.toast(format!("{} changed while you read it: this is how it is now", late[0]), false);
+        }
+        self.name_changed();
+        Ok(())
+    }
+
+    /// Tells the diff which files were read before and changed since.
+    pub fn name_changed(&mut self) {
+        let (read, _) = self.diff.files_read();
+        self.diff.changed_since = if self.args.is_empty() || self.is_review() {
+            self.diff.files.iter().map(|f| &f.path).filter(|p| self.read.has(p) && !read.contains(*p)).cloned().collect()
+        } else {
+            Default::default()
+        };
+    }
+
+    /// The file under the cursor is read: fold it and go to the next one that is not.
+    pub fn read_next(&mut self) -> Result<()> {
+        if self.focus == Focus::Git && !self.git_target() {
+            return Ok(());
+        }
+        if self.diff.files.is_empty() {
+            return Ok(());
+        }
+        let f = self.diff.current_file();
+        self.diff.anchor = None;
+        self.diff.visual = false;
+        self.folding(|d| {
+            if !d.is_folded(f) {
+                d.fold(f, true);
+            }
+        })?;
+        match self.diff.next_unread(f.min(self.diff.files.len().max(1) - 1)) {
+            Some(next) => self.diff.goto_file(next),
+            None => {
+                let n = self.diff.files_read().1;
+                self.toast(if n == 1 { "The file is read".to_string() } else { format!("All {n} files are read") }, false);
+            }
+        }
+        self.pane_follows_diff();
+        Ok(())
+    }
+
     /// Puts the diff cursor on the file selected in the git pane, so stage
     /// and discard act on it.
     /// With the keys in the git pane on a file, the filled row follows the diff
@@ -781,6 +850,10 @@ impl App {
             KeyCode::Left => Act::Fold(true),
             KeyCode::Right => Act::Fold(false),
             KeyCode::Char('=') => Act::FoldAll,
+            KeyCode::Char('f') if !ctrl => Act::ReadNext,
+            KeyCode::Char('w') if !ctrl => Act::ToggleWrap,
+            KeyCode::Char('+') => Act::Around(true),
+            KeyCode::Char('-') => Act::Around(false),
             KeyCode::Char('c') => Act::Note,
             KeyCode::Enter if self.diff.at() == At::Note => Act::Note,
             KeyCode::Enter if matches!(self.diff.at(), At::File(_)) => {
@@ -845,7 +918,7 @@ impl App {
                 self.diff.select_row(row);
             }
             // a sideways wheel shows the rest of long lines; the last 20 columns stay
-            MouseEventKind::ScrollRight if inside(self.diff_area) => self.diff.left = (self.diff.left + 6).min(self.diff.longest().saturating_sub(20)),
+            MouseEventKind::ScrollRight if inside(self.diff_area) && !self.diff.wrap => self.diff.left = (self.diff.left + 6).min(self.diff.longest().saturating_sub(20)),
             MouseEventKind::ScrollLeft if inside(self.diff_area) => self.diff.left = self.diff.left.saturating_sub(6),
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside(self.diff_area) => {
                 self.diff.scroll_by(if matches!(m.kind, MouseEventKind::ScrollDown) { 3 } else { -3 });
@@ -916,19 +989,23 @@ impl App {
                 } else if inside(self.diff_area) {
                     self.focus = Focus::Diff;
                     let i = self.diff.scroll + (m.row - self.diff_area.y) as usize;
-                    // the note button adds a note on its line
-                    if let Some((x, left)) = self.diff.plus_at(i) {
+                    // the buttons: a note on this line, or more lines around this hunk
+                    if let Some((x, name, left)) = self.diff.button_at(i) {
                         let col = m.column - self.diff_area.x;
-                        if col >= x && col < x + NOTE_W {
+                        if col >= x && col < x + name.len() as u16 {
                             self.diff.anchor = None;
                             self.diff.select_row(m.row - self.diff_area.y);
                             self.left = left;
+                            if name == crate::diff::MORE_BUTTON {
+                                return self.act(Act::Around(true));
+                            }
                             self.start_note();
                             return Ok(());
                         }
                     }
                     self.left = m.column < self.diff_area.x + self.diff.half();
-                    self.diff.click(m.row - self.diff_area.y, m.column - self.diff_area.x);
+                    let (row, col) = (m.row - self.diff_area.y, m.column - self.diff_area.x);
+                    self.folding(|d| d.click(row, col))?;
                     // dragging from here selects lines
                     self.diff.anchor = Some(self.diff.cursor);
                     self.diff_drag = true;

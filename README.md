@@ -40,6 +40,10 @@ Tabs: `1` Files, `2` Changes. Press `?` for every key.
 | `d` in a commit or checkpoint | revert that hunk (or the selected lines) in your files |
 | `ctrl+z` | undo, on every tab: a stage, discard, revert, restore, note delete, stash drop, file move or edit (`u` works too) |
 | `c` | add a note on a line |
+| `f` | the file is read: fold it and go to the next one you have not read |
+| `R` | only what is new since you read each file, on any tab |
+| `+` / `-` | more or fewer lines around the hunk |
+| `w` | wrap long lines in the diff, or cut them with `…` (kept for the next run) |
 | `K` | checkpoints |
 | `H` | history of the file or folder under the cursor, on any tab |
 | `b` | in the editor, after `esc`: who last changed each line |
@@ -68,6 +72,20 @@ staged yet, and a red foot under a line marks lines removed after it. The
 status bar counts them for the file you are in ("1 line added  2 changed
 2 removed"); an edited line counts once, as changed. The scrollbar on the right shows the same
 marks for the whole file. The preview in Files has both too.
+
+**Reviewing an agent's work.** A folded file counts as read: `f` folds it and
+goes to the next one, and the top right says "3 of 12 files read". Kelp
+remembers this between runs. When the agent changes a file you have read, the
+file opens again and its name says "changed since you read it". `R` then shows
+only the lines that are new since you read each file, and files you have not
+read in full. `f` works there too. Unfolding a file takes its mark back.
+
+`[more lines]` on a hunk's first row does the same as `+`: ten more lines
+above and below. Staging the hunk still stages only its changes.
+
+In the commit box `tab` or `↓` goes to the description below the subject,
+where `enter` makes a new line. `ctrl+s` commits from either. A pasted
+message is split the same way, and Amend opens with the whole message.
 
 In a diff the name of the file you are in stays on the top row. A click on it goes
 to the start of the file, and a click on its arrow folds the file.
