@@ -130,16 +130,17 @@ impl App {
         // the selection follows its file or commit when rows above it come and go;
         // a file that left its section gives its place to the next one there
         if let Some((at, key)) = self.git_key.clone().filter(|(at, _)| *at == self.git_sel) {
-            let keys: Vec<Option<GitKey>> = (0..rows.len()).map(|i| self.git_key_at(&rows, i)).collect();
             // a file is the same file wherever it stands in its section
-            let like = |k: &Option<GitKey>| match (k, &key) {
-                (Some(GitKey::File(s, p, _)), GitKey::File(s2, p2, _)) => s == s2 && p == p2,
-                (k, _) => k.as_ref() == Some(&key),
+            let like = |r: &GitRow| match (r, &key) {
+                (GitRow::File(f), GitKey::File(sec, path, _)) => files[*f].section == *sec && files[*f].path == *path,
+                (GitRow::Stash(i), GitKey::Stash(hash)) => self.stashes[*i].hash == *hash,
+                (GitRow::Commit(i), GitKey::Commit(hash)) => self.pane_commits()[*i].hash == *hash,
+                _ => false,
             };
-            let same = keys.iter().position(like);
+            let same = rows.iter().position(like);
             let place = || match &key {
                 GitKey::File(sec, _, nth) => {
-                    let mine: Vec<usize> = (0..rows.len()).filter(|&i| matches!(&keys[i], Some(GitKey::File(s, ..)) if s == sec)).collect();
+                    let mine: Vec<usize> = (0..rows.len()).filter(|&i| matches!(rows[i], GitRow::File(f) if files[f].section == *sec)).collect();
                     mine.get((*nth).min(mine.len().saturating_sub(1))).copied()
                 }
                 GitKey::Stash(_) | GitKey::Commit(_) => None,
@@ -157,7 +158,16 @@ impl App {
         self.git_rows = rows;
     }
 
-    pub fn view_name(&self) -> String {
+    pub fn view_name(&mut self) -> String {
+        if let Some((_, name)) = self.title.as_ref().filter(|(args, _)| *args == self.args) {
+            return name.clone();
+        }
+        let name = self.name_view();
+        self.title = Some((self.args.clone(), name.clone()));
+        name
+    }
+
+    fn name_view(&self) -> String {
         if self.args.is_empty() {
             return "Working tree".into();
         }
@@ -187,7 +197,9 @@ impl App {
                 Some(GitRow::File(f)) => match self.diff.files[*f].section {
                     Section::Staged => vec![("enter", "show"), ("s", "unstage"), ("C", "commit")],
                     Section::Conflicts => vec![("e", "edit"), ("s", "mark resolved")],
-                    _ => vec![("enter", "show"), ("s", "stage"), ("d", "discard"), ("C", "commit")],
+                    // a commit, a stash or a checkpoint: nothing to stage in it
+                    Section::Commit => vec![("enter", "show"), ("esc", "back")],
+                    Section::Changes => vec![("enter", "show"), ("s", "stage"), ("d", "discard"), ("C", "commit")],
                 },
                 Some(GitRow::Commit(_)) if self.file_log.is_some() => vec![("↑↓", "older, newer"), ("enter", "read"), ("→", "more"), ("esc", "back")],
                 Some(GitRow::Stash(_) | GitRow::Commit(_)) => vec![("enter", "open"), ("→", "more")],
@@ -266,7 +278,7 @@ impl App {
         // the two buttons in the diff: the arrow that folds a file, and the one that adds a note
         if let Some((mx, my)) = self.mouse.filter(|_| self.over(self.diff_area)) {
             let (i, col) = (self.diff.scroll + (my - self.diff_area.y) as usize, mx - self.diff_area.x);
-            if self.diff.is_file_row(i) && col < 2 {
+            if self.diff.name_at(my - self.diff_area.y).is_some() && col < 2 {
                 style::lit(buf, Rect { x: self.diff_area.x, y: my, width: 2, height: 1 });
             } else if let Some((x, _)) = self.diff.plus_at(i).filter(|&(x, _)| col >= x && col < x + NOTE_W) {
                 style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: NOTE_W, height: 1 });
@@ -551,7 +563,7 @@ impl App {
         if !d.body.is_empty() {
             lines.push(Line::default());
         }
-        for l in &d.body {
+        for l in &joined(&d.body) {
             // an empty line stays one: wrapping it would give none
             lines.extend(if l.is_empty() { vec![Line::default()] } else { textwrap::wrap(l, w).into_iter().map(|l| Line::raw(format!(" {l}"))).collect() });
         }
@@ -817,8 +829,8 @@ impl App {
                 self.bar_hot = bar;
                 self.git_hover = inside(self.git_list).then(|| self.git_scroll + (m.row - self.git_list.y) as usize);
                 self.diff.hover = None;
-                if inside(self.diff_area) {
-                    let i = self.diff.scroll + (m.row - self.diff_area.y) as usize;
+                if inside(self.diff_area)
+                    && let Some(i) = self.diff.row_at(m.row - self.diff_area.y) {
                     let left = self.diff.shown() == crate::diff::Mode::Split && m.column < self.diff_area.x + self.diff.half();
                     self.diff.hover = Some((i, left));
                 }
@@ -968,11 +980,40 @@ impl App {
     }
 }
 
+/// The lines of a commit message, with a list item that was wrapped at a fixed
+/// width in one piece: the pane wraps it again at its own width.
+fn joined(body: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut item = false;
+    for l in body {
+        let (text, indent) = (l.trim_start(), l.len() - l.trim_start().len());
+        let bullet = ["- ", "* "].iter().any(|b| text.starts_with(b));
+        if item && indent >= 2 && !bullet && !text.is_empty() {
+            let last = out.last_mut().unwrap();
+            last.push(' ');
+            last.push_str(text);
+            continue;
+        }
+        item = bullet;
+        out.push(l.clone());
+    }
+    out
+}
+
 /// The length of the "scope: " a commit subject starts with, as in
 /// "diff: fold read files" or "fix(parser): keep the last line". 0 without one.
 fn scope_len(subject: &str) -> usize {
     match subject.split_once(": ") {
         Some((head, _)) if head.len() <= 24 && !head.contains(char::is_whitespace) => head.len() + 1,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_wrapped_list_item_is_one_line_and_other_lines_stay() {
+        let body: Vec<String> = ["- first item that", "  goes on", "- second", "", "Text", "  indented"].map(String::from).to_vec();
+        assert_eq!(super::joined(&body), ["- first item that goes on", "- second", "", "Text", "  indented"]);
     }
 }

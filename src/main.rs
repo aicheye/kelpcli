@@ -184,6 +184,12 @@ pub struct App {
     message_at: Instant,
     /// working tree state at the last load, to reload when it changes
     fingerprint: String,
+    /// counts the loads: a check that began before the newest one is out of date
+    loads: u64,
+    /// a check for outside changes that runs on a thread, and the load it began after
+    checking: Option<(u64, std::sync::mpsc::Receiver<Check>)>,
+    /// what the diff shows, for the top bar: git is asked once, not on every draw
+    title: Option<(Vec<String>, String)>,
     /// set by `show`: the next reload loads a diff other than the one on screen
     other_diff: bool,
     checked: Instant,
@@ -198,6 +204,14 @@ pub struct App {
     draft: Option<String>,
     /// the git pane's selected row and what it was, to follow it when rows change
     git_key: Option<(usize, changes::GitKey)>,
+}
+
+/// What a check for changes made outside kelp found.
+struct Check {
+    fingerprint: String,
+    /// for Files and the editor: the counts in the status bar and the letters beside the files
+    files: Option<(git::RepoState, browse::Letters)>,
+    took: Duration,
 }
 
 #[derive(Clone)]
@@ -245,31 +259,38 @@ impl App {
         if !self.in_git {
             return Ok(());
         }
-        let mode = self.diff.mode;
+        // git runs in parallel: one process after another took most of a reload. What the check
+        // for outside changes compares is read before the diff, so no change falls between them
+        let (state, fingerprint, stashes) = std::thread::scope(|s| {
+            let (fp, st) = (s.spawn(git::fingerprint), s.spawn(git::stashes));
+            (git::state(), fp.join().unwrap_or_default(), st.join().unwrap_or_default())
+        });
+        (self.state, self.fingerprint, self.stashes) = (state, fingerprint, stashes);
+        self.loads += 1;
+        self.title = None;
+        let files = std::thread::scope(|s| {
+            let recent = s.spawn(|| git::recent(self.state.remote, self.state.behind > 0, self.commit_limit));
+            let files = git::load(&self.args);
+            (files, recent.join().unwrap_or_default())
+        });
+        self.recent = files.1;
+        let files = files.0?;
         // the cursor and the selection stay on their lines, not their row numbers;
         // another diff (a commit, a stash) opens at its top instead
         let keep = !std::mem::take(&mut self.other_diff);
         let cursor = self.diff.mark(self.diff.cursor).filter(|_| keep);
         let anchor = self.diff.anchor.and_then(|a| self.diff.mark(a)).filter(|_| keep);
-        let folded = std::mem::take(&mut self.diff.folded);
-        self.state = git::state();
-        self.fingerprint = git::fingerprint();
-        self.recent = git::recent(self.state.remote, self.state.behind > 0, self.commit_limit);
-        self.stashes = git::stashes();
         // a file's history starts with what is not committed, which a save or a restore changes
         if let Some(log) = self.file_log.as_mut() {
             let had = log.commits.first().is_some_and(|c| c.hash.is_empty());
             log.commits.splice(0..usize::from(had), git::uncommitted(&log.rel));
         }
-        let mut d = Diff::new(git::load(&self.args)?, style::Tints::detect_cached());
-        if d.mode != mode {
-            d.toggle_mode();
-        }
         // files changed: notes move with the lines they are on
         let _ = self.store.follow_lines();
-        d.notes = self.store.notes.clone();
+        let visual = self.diff.visual;
+        let old = std::mem::replace(&mut self.diff, Diff::new(vec![], style::Tints::detect_cached()));
         // a folded file that changed since it was folded is open again: say which
-        let opened = d.keep_folds(folded);
+        let (mut d, opened) = Diff::replacing(old, files, self.store.notes.clone());
         if self.args.is_empty() && !opened.is_empty() {
             let names: Vec<&str> = opened.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
             let more = if opened.len() > 3 { format!(" and {} more", opened.len() - 3) } else { String::new() };
@@ -282,14 +303,10 @@ impl App {
                 d.unmarked.insert(f.path.clone());
             }
         }
-        d.height = self.diff.height;
-        d.set_width(self.diff.width());
         d.set_split(self.diff_split);
-        // a reload keeps the selection and the mouse position
+        // a reload keeps the selection
         d.anchor = anchor.map(|a| d.find(&a));
-        d.visual = self.diff.visual && d.anchor.is_some();
-        d.hover = self.diff.hover;
-        d.left = self.diff.left;
+        d.visual = visual && d.anchor.is_some();
         if let Some(c) = cursor {
             d.restore(&c);
         }
@@ -604,21 +621,58 @@ impl App {
             }
         }
         if self.checked.elapsed() >= self.check_every && self.job.is_none() {
-            let began = Instant::now();
             for said in self.agents.poll() {
                 self.toast(said, false);
             }
-            match self.view {
-                View::Files | View::Edit => self.browse.refresh(),
-                View::Changes => {
-                    if self.args.is_empty() && git::fingerprint() != self.fingerprint {
-                        self.reload()?;
-                    }
-                }
+            if self.view != View::Changes {
+                self.browse.refresh();
             }
-            // keys wait while this runs: in a large repository it takes at most a tenth of the time
-            self.check_every = (began.elapsed() * 10).max(Duration::from_secs(1));
+            self.start_check();
             self.checked = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Asks git on a thread whether something changed, so keys do not wait for it.
+    fn start_check(&mut self) {
+        // another commit or a stash on screen does not change
+        if !self.in_git || self.checking.is_some() || (self.view == View::Changes && !self.args.is_empty()) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = (self.view != View::Changes).then(|| self.browse.cwd.clone());
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            let fingerprint = git::fingerprint();
+            let files = dir.map(|d| (git::state(), browse::git_letters(&d)));
+            let _ = tx.send(Check { fingerprint, files, took: began.elapsed() });
+        });
+        self.checking = Some((self.loads, rx));
+    }
+
+    /// Uses the answer of that check, once it is there.
+    fn finish_check(&mut self) -> Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        let Some((load, rx)) = &self.checking else { return Ok(()) };
+        let (load, res) = (*load, rx.try_recv());
+        if matches!(res, Err(TryRecvError::Empty)) {
+            return Ok(());
+        }
+        self.checking = None;
+        let Ok(c) = res else { return Ok(()) };
+        // in a large repository the checks take at most a tenth of the time
+        self.check_every = (c.took * 10).max(Duration::from_secs(1));
+        // kelp loaded the diff again meanwhile, perhaps of another repository
+        if load != self.loads {
+            return Ok(());
+        }
+        match (self.view, c.files) {
+            (View::Changes, _) if self.args.is_empty() && self.job.is_none() && c.fingerprint != self.fingerprint => self.reload()?,
+            (View::Files | View::Edit, Some((state, letters))) => {
+                self.state = state;
+                self.browse.set_letters(letters);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1613,7 +1667,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App, stop: &std::sync::atomic::Atom
             crossterm::execute!(std::io::stdout(), shape)?;
         }
         // a job, a previewing list or a loading image wants a quick wake-up
-        let busy = app.job.is_some() || app.browse.is_loading() || app.pane_preview || app.picker.as_ref().is_some_and(|p| p.is_preview());
+        let busy = app.job.is_some() || app.checking.is_some() || app.browse.is_loading() || app.pane_preview || app.picker.as_ref().is_some_and(|p| p.is_preview());
         let wait = if busy { 50 } else { 500 };
         let res = if event::poll(Duration::from_millis(wait))? {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1652,7 +1706,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App, stop: &std::sync::atomic::Atom
             }
         };
         // timed work runs even while mouse moves keep events coming
-        let res = res.and_then(|_| if app.ticked.elapsed() >= Duration::from_millis(500) { app.ticked = Instant::now(); app.tick() } else { Ok(()) });
+        let res = res.and_then(|_| if app.ticked.elapsed() >= Duration::from_millis(500) { app.ticked = Instant::now(); app.tick() } else { Ok(()) }).and_then(|_| app.finish_check());
         if let Err(e) = res {
             app.toast(format!("{e:#}"), true);
         }
@@ -1922,6 +1976,9 @@ fn main() -> Result<()> {
         message: None,
         message_at: Instant::now(),
         fingerprint: String::new(),
+        loads: 0,
+        checking: None,
+        title: None,
         other_diff: false,
         checked: Instant::now(),
         check_every: Duration::from_secs(1),

@@ -69,6 +69,9 @@ status bar counts them for the file you are in ("1 line added  2 changed
 2 removed"); an edited line counts once, as changed. The scrollbar on the right shows the same
 marks for the whole file. The preview in Files has both too.
 
+In a diff the name of the file you are in stays on the top row. A click on it goes
+to the start of the file, and a click on its arrow folds the file.
+
 Every list and view that is longer than its window has a scrollbar on its
 right edge: click or drag it to go there. The git pane and a file's history read 50 commits, and
 older ones only when you scroll to the end of the list. While older ones

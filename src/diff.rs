@@ -67,6 +67,10 @@ pub struct Diff {
     pub notes: Vec<Note>,
     note_rows: Vec<NoteRow>,
     width: u16,
+    /// how many digits the longest line number has
+    numw: usize,
+    /// the longest line of code in columns, counted when first asked for
+    longest: std::cell::OnceCell<usize>,
     /// where the old/new columns meet, in thousandths of the width
     split: u16,
     /// folded files by section and path, each with `seen` of its diff then: a
@@ -227,12 +231,48 @@ pub enum At {
 
 impl Diff {
     pub fn new(files: Vec<File>, tints: Tints) -> Self {
+        let mut d = Self::unbuilt(files, tints);
+        d.build_rows();
+        d
+    }
+
+    /// A diff whose rows are not made yet.
+    fn unbuilt(files: Vec<File>, tints: Tints) -> Self {
         // filled in by `highlight` for the hunks on screen
         let spans = files.iter().map(|f| vec![None; f.hunks.len()]).collect();
         let words = files.iter().map(|f| vec![None; f.hunks.len()]).collect();
-        let mut d = Diff { files, spans, words, left: 0, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, split: 500, folded: HashMap::new(), unmarked: HashSet::new(), focused: true, anchor: None, visual: false, hover: None };
-        d.build_rows();
-        d
+        let last = files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).flat_map(|l| [l.old, l.new]).flatten().max().unwrap_or(1);
+        let numw = last.to_string().len();
+        Diff { files, spans, words, left: 0, tints, mode: Mode::Split, rows: vec![], cursor: 0, scroll: 0, height: 1, notes: vec![], note_rows: vec![], width: 80, numw, longest: Default::default(), split: 500, folded: HashMap::new(), unmarked: HashSet::new(), focused: true, anchor: None, visual: false, hover: None }
+    }
+
+    /// `files` in place of the ones in `old`, laid out the same way. Hunks that
+    /// did not change keep their colours. Also returns the paths of files that
+    /// were folded and are open again, since their diff changed.
+    pub fn replacing(old: Diff, files: Vec<File>, notes: Vec<Note>) -> (Diff, Vec<String>) {
+        let mut d = Self::unbuilt(files, old.tints);
+        (d.mode, d.width, d.split, d.height) = (old.mode, old.width, old.split, old.height);
+        (d.left, d.hover, d.focused, d.notes) = (old.left, old.hover, old.focused, notes);
+        let mut done: HashMap<&str, Vec<(&crate::git::Hunk, Option<_>, Option<_>)>> = HashMap::new();
+        for ((f, spans), words) in old.files.iter().zip(old.spans).zip(old.words) {
+            for ((h, s), w) in f.hunks.iter().zip(spans).zip(words) {
+                if s.is_some() {
+                    done.entry(&f.path).or_default().push((h, s, w));
+                }
+            }
+        }
+        for (fi, f) in d.files.iter().enumerate() {
+            let Some(known) = done.get_mut(f.path.as_str()) else { continue };
+            for (hi, h) in f.hunks.iter().enumerate() {
+                // the first line holds the line numbers, which an edit above moves
+                if let Some(k) = known.iter().position(|(o, ..)| o.raw[1..] == h.raw[1..]) {
+                    let (_, s, w) = known.swap_remove(k);
+                    (d.spans[fi][hi], d.words[fi][hi]) = (s, w);
+                }
+            }
+        }
+        let opened = d.keep_folds(old.folded);
+        (d, opened)
     }
 
     /// Colours the hunks with rows on screen. Hunks over 3000 lines stay
@@ -392,7 +432,7 @@ impl Diff {
                     (n.side == "new" && l.new == Some(n.line)) || (n.side == "old" && l.old == Some(n.line) && l.kind == Kind::Del)
                 })
             };
-            let last_entry = !files[fi + 1..].iter().any(|g| g.path == f.path);
+            let last_entry = !self.notes.is_empty() && !files[fi + 1..].iter().any(|g| g.path == f.path);
             let lost: Vec<(String, u32)> = self
                 .notes
                 .iter()
@@ -631,8 +671,10 @@ impl Diff {
     pub fn move_cursor(&mut self, delta: isize) {
         let last = self.rows.len().saturating_sub(1) as isize;
         self.cursor = (self.cursor as isize + delta).clamp(0, last) as usize;
-        if self.cursor < self.scroll {
+        if self.cursor < self.first_shown() {
             self.scroll = self.cursor;
+            // the row above goes under the pinned file name, so the cursor's row stays in view
+            self.scroll -= usize::from(self.pinned().is_some());
         } else if self.cursor >= self.scroll + self.height {
             self.scroll = self.cursor + 1 - self.height;
         }
@@ -641,7 +683,42 @@ impl Diff {
     pub fn scroll_by(&mut self, delta: isize) {
         let max = self.rows.len().saturating_sub(self.height) as isize;
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
-        self.cursor = self.cursor.clamp(self.scroll, (self.scroll + self.height).saturating_sub(1));
+        let first = self.first_shown();
+        self.cursor = self.cursor.clamp(first, (self.scroll + self.height).saturating_sub(1).max(first));
+    }
+
+    /// The file whose name is drawn over the top row, since its own row is scrolled away.
+    fn pinned(&self) -> Option<usize> {
+        // a view of one or two rows has no room for it
+        if self.scroll == 0 || self.height < 3 || matches!(self.rows.get(self.scroll), None | Some(Row::File(_) | Row::Gap | Row::Section(..))) {
+            return None;
+        }
+        self.rows[..self.scroll].iter().rev().find_map(|r| match r {
+            Row::File(f) => Some(*f),
+            _ => None,
+        })
+    }
+
+    /// The first row in view: the pinned file name covers the one at the top.
+    fn first_shown(&self) -> usize {
+        self.scroll + usize::from(self.pinned().is_some())
+    }
+
+    /// The file whose name is on row `row` of the view, pinned or in its place.
+    pub fn name_at(&self, row: u16) -> Option<usize> {
+        match (row, self.pinned()) {
+            (0, Some(f)) => Some(f),
+            _ => match self.rows.get(self.scroll + row as usize) {
+                Some(Row::File(f)) => Some(*f),
+                _ => None,
+            },
+        }
+    }
+
+    /// The row of the diff drawn on row `row` of the view; None under the pinned name and past the end.
+    pub fn row_at(&self, row: u16) -> Option<usize> {
+        let i = self.scroll + row as usize;
+        (i >= self.first_shown() && i < self.rows.len()).then_some(i)
     }
 
     /// Jumps to the next (+1) or previous (-1) hunk header.
@@ -681,12 +758,16 @@ impl Diff {
     /// Moves the cursor to the clicked row. A click on a file's ▾ or ▸
     /// folds or unfolds it.
     pub fn click(&mut self, row: u16, col: u16) {
-        self.select_row(row);
-        if let Some(Row::File(f)) = self.rows.get(self.cursor).copied()
-            && col < 2 && self.scroll + row as usize == self.cursor {
-                let folded = self.is_folded(f);
-                self.fold(f, !folded);
-            }
+        let Some(f) = self.name_at(row) else { return self.select_row(row) };
+        if col < 2 {
+            let folded = self.is_folded(f);
+            self.fold(f, !folded);
+        } else if row == 0 && self.pinned().is_some() {
+            // the pinned name leads to the top of its file
+            self.goto_file(f);
+        } else {
+            self.select_row(row);
+        }
     }
 
     /// How many rows the diff has, shown or not.
@@ -694,13 +775,8 @@ impl Diff {
         self.rows.len()
     }
 
-    /// Whether row `i` is a file's name: a click on its arrow folds the file.
-    pub fn is_file_row(&self, i: usize) -> bool {
-        matches!(self.rows.get(i), Some(Row::File(_)))
-    }
-
     pub fn select_row(&mut self, row: u16) {
-        let i = self.scroll + row as usize;
+        let i = (self.scroll + row as usize).max(self.first_shown());
         if i < self.rows.len() {
             self.cursor = i;
         }
@@ -750,18 +826,6 @@ impl Diff {
         }
     }
 
-    fn numw(&self) -> usize {
-        let max = self
-            .files
-            .iter()
-            .flat_map(|f| f.hunks.iter().flat_map(|h| h.lines.iter()))
-            .flat_map(|l| [l.old, l.new])
-            .flatten()
-            .max()
-            .unwrap_or(1);
-        max.to_string().len()
-    }
-
     /// The row with a file's name, status and line counts.
     fn file_header(&self, buf: &mut Buffer, r: Rect, f: usize, sel: bool) {
         let file = &self.files[f];
@@ -783,14 +847,17 @@ impl Diff {
             Span::styled(label, label_style),
         ])
         .render(r, buf);
-        let counts = Line::from(vec![
-            Span::styled(format!("+{}", file.added), Style::new().fg(style::ADD)),
-            Span::raw(" "),
-            Span::styled(format!("-{} ", file.removed), Style::new().fg(style::DEL)),
-        ])
-        .right_aligned();
+        // as in the git pane: a count of zero is left out
+        let mut counts = vec![];
+        if file.added > 0 {
+            counts.push(Span::styled(format!("+{}", file.added), Style::new().fg(style::ADD)));
+        }
+        if file.removed > 0 {
+            counts.push(Span::styled(format!(" −{}", file.removed), Style::new().fg(style::DEL)));
+        }
+        counts.push(Span::raw(" "));
         if !file.hunks.is_empty() {
-            counts.render(r, buf);
+            Line::from(counts).right_aligned().render(r, buf);
         }
     }
 
@@ -865,13 +932,13 @@ impl Diff {
 
     /// The columns code gets in a cell `width` wide, after rail, numbers and sign.
     fn code_room(&self, width: u16, col: Col) -> usize {
-        let nums = if col == Col::Both { 2 * self.numw() + 2 } else { self.numw() + 1 };
+        let nums = if col == Col::Both { 2 * self.numw + 2 } else { self.numw + 1 };
         (width as usize).saturating_sub(nums + 3)
     }
 
     /// The longest line of code, in columns, to stop scrolling right past it.
     pub fn longest(&self) -> usize {
-        self.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.text.chars().map(cols).sum()).max().unwrap_or(0)
+        *self.longest.get_or_init(|| self.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.text.chars().map(cols).sum()).max().unwrap_or(0))
     }
 
     /// Paints one side of a line: rail, number, sign, code. `shift` columns
@@ -895,7 +962,7 @@ impl Diff {
             bg.map_or(Style::new(), |c| Style::new().bg(c))
         };
         buf.set_style(area, row_style);
-        let w = self.numw();
+        let w = self.numw;
         let num = |n: Option<u32>| n.map_or(" ".repeat(w), |n| format!("{n:>w$}"));
         let gutter = match col {
             Col::Both => format!("{} {} ", num(line.old), num(line.new)),
@@ -960,16 +1027,10 @@ impl Widget for &Diff {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.render_rows(area, buf);
         // the name of the file at the top stays pinned while its lines scroll
-        if self.scroll > 0 && !matches!(self.rows.get(self.scroll), Some(Row::File(_) | Row::Gap | Row::Section(..))) {
-            let f = self.rows[..self.scroll.min(self.rows.len())].iter().rev().find_map(|r| match r {
-                Row::File(f) => Some(*f),
-                _ => None,
-            });
-            if let Some(f) = f {
-                let r = Rect { height: 1, ..area };
-                ratatui::widgets::Clear.render(r, buf);
-                self.file_header(buf, r, f, false);
-            }
+        if let Some(f) = self.pinned() {
+            let r = Rect { height: 1, ..area };
+            ratatui::widgets::Clear.render(r, buf);
+            self.file_header(buf, r, f, false);
         }
     }
 }
@@ -1270,6 +1331,36 @@ mod tests {
         let mut d = diff(TWO);
         d.set_notes(vec![note("n1", 50), note("n2", 50)]);
         assert_eq!(d.note_rows.iter().filter(|r| matches!(r.part, Part::Top)).count(), 2);
+    }
+
+    #[test]
+    fn the_cursor_is_never_under_the_pinned_file_name() {
+        let mut d = diff(TWO);
+        d.height = 4;
+        d.move_cursor(isize::MAX / 2);
+        while d.cursor > 0 {
+            d.move_cursor(-1);
+            assert!(d.row_at((d.cursor - d.scroll) as u16) == Some(d.cursor), "row {} with {} at the top", d.cursor, d.scroll);
+        }
+        // the wheel takes the cursor along, also below the name
+        d.scroll_by(3);
+        assert_eq!((d.scroll, d.cursor), (3, 4));
+        // the pinned name is the file's: a click beside its arrow goes to the top of the file
+        assert_eq!((d.name_at(0), d.name_at(1)), (Some(0), None));
+        d.click(0, 10);
+        assert_eq!((d.scroll, d.cursor), (0, 0));
+    }
+
+    #[test]
+    fn a_hunk_that_only_moved_keeps_its_colours() {
+        let mut d = diff(TWO);
+        d.highlight(&Highlighter::new());
+        // two lines were added above the second hunk, and the first one changed
+        let moved = TWO.replace("@@ -10,3 +10,3 @@", "@@ -10,3 +12,3 @@").replace("let x = 2;", "let x = 3;");
+        let (after, _) = Diff::replacing(d, crate::git::parse(&moved, Section::Changes), vec![]);
+        assert!(after.spans[0][0].is_none() && after.spans[0][1].is_some());
+        assert!(after.words[0][1].is_some());
+        assert_eq!(after.height, 30);
     }
 
     #[test]

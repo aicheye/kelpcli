@@ -60,7 +60,7 @@ pub struct Browse {
     /// files copied or cut (true) for a paste
     pub clip: Option<(Vec<PathBuf>, bool)>,
     /// git status letter by absolute path; folders holding changes get one too
-    git: HashMap<PathBuf, char>,
+    git: Letters,
     /// the name selected in each folder visited, to come back to it
     remembered: HashMap<PathBuf, String>,
     pub preview: Preview,
@@ -81,6 +81,37 @@ pub struct Browse {
     pub hot_border: Option<usize>,
     /// where the mouse is: the row under it is drawn lighter
     pub mouse: Option<(u16, u16)>,
+}
+
+/// Git status letters by absolute path; a folder that holds changes has one too.
+pub type Letters = HashMap<PathBuf, char>;
+
+/// The letters of the repository `dir` is in; none outside one.
+pub fn git_letters(dir: &Path) -> Letters {
+    let mut all = Letters::new();
+    let Some(root) = dir.ancestors().find(|a| a.join(".git").exists()) else { return all };
+    let Ok(out) = std::process::Command::new("git").args(["--no-optional-locks", "status", "--porcelain=v1", "-z"]).current_dir(dir).output() else {
+        return all;
+    };
+    for entry in String::from_utf8_lossy(&out.stdout).split('\0') {
+        let (Some(xy), Some(rel)) = (entry.get(..2), entry.get(3..)) else { continue };
+        let c = match xy {
+            "??" => '?',
+            x if x.contains('U') => 'U',
+            x if x.contains('A') => 'A',
+            x if x.contains('D') => 'D',
+            _ => 'M',
+        };
+        let path = root.join(rel.trim_end_matches('/'));
+        for a in path.ancestors().skip(1) {
+            if a == root || !a.starts_with(root) {
+                break;
+            }
+            all.entry(a.to_path_buf()).or_insert('M');
+        }
+        all.insert(path, c);
+    }
+    all
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -182,11 +213,19 @@ impl Browse {
 
     /// Reads the folder again, keeping the selection on the same name.
     pub fn load(&mut self) {
+        self.git = git_letters(&self.cwd);
+        self.load_dir();
+    }
+
+    pub fn set_letters(&mut self, letters: Letters) {
+        self.git = letters;
+    }
+
+    fn load_dir(&mut self) {
         let keep = self.selected().map(|e| e.name.clone()).or_else(|| self.remembered.get(&self.cwd).cloned());
         self.all = read_dir(&self.cwd);
         self.dir_mtime = mtime(&self.cwd);
         self.parent = self.cwd.parent().map(read_dir).unwrap_or_default();
-        self.load_git();
         self.apply_filter();
         if let Some(name) = keep
             && let Some(i) = self.entries.iter().position(|e| e.name == name) {
@@ -194,39 +233,6 @@ impl Browse {
             }
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.preview_for = None;
-    }
-
-    fn load_git(&mut self) {
-        self.git.clear();
-        let Ok(out) = std::process::Command::new("git")
-            .args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
-            .current_dir(&self.cwd)
-            .output()
-        else {
-            return;
-        };
-        let Ok(root) = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&self.cwd).output() else {
-            return;
-        };
-        let root = PathBuf::from(String::from_utf8_lossy(&root.stdout).trim());
-        for entry in String::from_utf8_lossy(&out.stdout).split('\0') {
-            let (Some(xy), Some(rel)) = (entry.get(..2), entry.get(3..)) else { continue };
-            let c = match xy {
-                "??" => '?',
-                x if x.contains('U') => 'U',
-                x if x.contains('A') => 'A',
-                x if x.contains('D') => 'D',
-                _ => 'M',
-            };
-            let path = root.join(rel.trim_end_matches('/'));
-            for a in path.ancestors().skip(1) {
-                if a == root || !a.starts_with(&root) {
-                    break;
-                }
-                self.git.entry(a.to_path_buf()).or_insert('M');
-            }
-            self.git.insert(path, c);
-        }
     }
 
     pub fn apply_filter(&mut self) {
@@ -252,12 +258,11 @@ impl Browse {
         }
     }
 
-    /// Reloads when the folder changed on disk, e.g. a file was added.
+    /// Reads the folder again when it changed on disk, e.g. a file was added.
+    /// The git letters come from the check that runs beside the window.
     pub fn refresh(&mut self) {
         if mtime(&self.cwd) != self.dir_mtime {
-            self.load();
-        } else {
-            self.load_git();
+            self.load_dir();
         }
     }
 
@@ -295,7 +300,13 @@ impl Browse {
         self.scroll = 0;
         self.all.clear();
         self.entries.clear();
-        self.load();
+        // the letters are of the whole repository: another folder of it needs no new ones
+        let root = |d: &Path| d.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
+        if root(&from).is_some_and(|r| root(&self.cwd) == Some(r)) {
+            self.load_dir();
+        } else {
+            self.load();
+        }
         // going up selects the folder we came from
         if let Some(i) = self.entries.iter().position(|e| e.path == from) {
             self.sel = i;
@@ -452,8 +463,11 @@ impl Browse {
         if e.link {
             spans.push(Span::styled(" →", style::chrome()));
         }
-        Line::from(spans).render(r, buf);
-        if let Some(&c) = self.git.get(&e.path) {
+        let letter = self.git.get(&e.path);
+        // a long name ends in … and leaves the letter its place
+        let room = (r.width as usize).saturating_sub(if letter.is_some() { 3 } else { 0 });
+        Line::from(style::fit(spans, room)).render(r, buf);
+        if let Some(&c) = letter {
             // the style is on the span: a styled line would give its colour to the whole row
             Line::from(Span::styled(format!("{c} "), Style::new().fg(style::status(c)))).right_aligned().render(r, buf);
         }
