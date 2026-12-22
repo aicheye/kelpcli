@@ -127,6 +127,8 @@ pub struct App {
     stashes: Vec<git::Stash>,
     /// the git pane row under the mouse: its stage button shows
     git_hover: Option<usize>,
+    /// where the stage buttons are drawn, for the click
+    stage_buttons: Vec<Rect>,
     /// the history of one file, listed in the git pane in place of the newest commits
     file_log: Option<FileLog>,
     /// the pane selection moved to another commit of that history: the diff
@@ -942,7 +944,7 @@ impl App {
             InputKind::RenameBranch(old) => format!("Rename {old}"),
             InputKind::NewWorktree => "New branch in a new worktree".into(),
             InputKind::Commit { all: false } => format!("Commit {}", plural(self.state.staged, "staged file")),
-            InputKind::Commit { all: true } => format!("Nothing staged: commit all {}", plural(self.state.changed, "change")),
+            InputKind::Commit { all: true } => format!("Nothing staged: commit all {}", plural(self.state.changed, "changed file")),
             InputKind::Amend => "Amend last commit: enter keeps this message".into(),
             InputKind::Filter => "Filter".into(),
             InputKind::Create => {
@@ -1062,10 +1064,10 @@ impl App {
             spans.push(Span::styled(st.branch.clone(), style::focus()));
             // the colours of the Push and Pull buttons in the git pane
             if st.ahead > 0 {
-                spans.push(Span::styled(format!(" ↑{}", st.ahead), Style::new().fg(style::MOD)));
+                spans.push(Span::styled(format!("  {}", to_push(st.ahead as usize)), Style::new().fg(style::MOD)));
             }
             if st.behind > 0 {
-                spans.push(Span::styled(format!(" ↓{}", st.behind), Style::new().fg(style::REMOTE)));
+                spans.push(Span::styled(format!("  {}", to_pull(st.behind as usize)), Style::new().fg(style::REMOTE)));
             }
             if let Some(op) = st.op {
                 let c = if st.conflicts > 0 { format!("{op}, {}", plural(st.conflicts, "conflict")) } else { format!("{op}, ready to continue") };
@@ -1092,7 +1094,8 @@ impl App {
             let p: String = spans[0].content.chars().skip(cut).collect();
             spans[0] = Span::styled(format!("…{p}"), spans[0].style);
         }
-        Line::from(spans).render(Rect { width: room as u16, ..rest }, buf);
+        // what still does not fit ends in …
+        Line::from(style::fit(spans, room)).render(Rect { width: room as u16, ..rest }, buf);
         // the style is on the span: a styled line would give its grey to the whole row
         Line::from(Span::styled(format!("{right} "), style::chrome())).right_aligned().render(rest, buf);
     }
@@ -1146,7 +1149,9 @@ impl App {
             }
         }
         if !self.stashes.is_empty() {
-            right.push((4, vec![Span::styled(format!("≡{} stashed", self.stashes.len()), Style::new().fg(style::STASH))]));
+            let n = self.stashes.len();
+            let stashes = if n == 1 { "≡ 1 stash".to_string() } else { format!("≡ {n} stashes") };
+            right.push((4, vec![Span::styled(stashes, Style::new().fg(style::STASH))]));
         }
         // shown only while one works: its stop is a toast
         if let Some(s) = self.agents.status() {
@@ -1559,6 +1564,16 @@ fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
+/// Commits that are here and not on the remote, as the top bar and the branch list say it.
+fn to_push(n: usize) -> String {
+    format!("↑ {} to push", plural(n, "commit"))
+}
+
+/// Commits that are on the remote and not here.
+fn to_pull(n: usize) -> String {
+    format!("↓ {} to pull", plural(n, "commit"))
+}
+
 /// Leaves the window to run `cmd` in the terminal, so editors and prompts
 /// work. On failure it waits for enter so the output can be read.
 fn run_outside(term: &mut DefaultTerminal, cmd: &[String]) -> Result<()> {
@@ -1872,6 +1887,7 @@ fn main() -> Result<()> {
         agents: agents::Watch::new(&notes_file),
         stashes: vec![],
         git_hover: None,
+        stage_buttons: vec![],
         file_log: None,
         pane_preview: false,
         details: Default::default(),

@@ -13,6 +13,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
 
+/// How wide the diff's note button is.
+const NOTE_W: u16 = crate::diff::NOTE_BUTTON.len() as u16;
+
 /// One row of the git pane.
 #[derive(Clone, PartialEq)]
 pub enum GitRow {
@@ -260,13 +263,13 @@ impl App {
             let hot = self.over(self.diff_bar) || self.drag == Drag::DiffBar;
             style::scrollbar(buf, (self.diff_bar.x, self.diff_bar.y), self.diff.height, self.diff.row_count(), self.diff.scroll, &[], hot);
         }
-        // the two buttons in the diff: the arrow that folds a file, and [+] that adds a note
+        // the two buttons in the diff: the arrow that folds a file, and the one that adds a note
         if let Some((mx, my)) = self.mouse.filter(|_| self.over(self.diff_area)) {
             let (i, col) = (self.diff.scroll + (my - self.diff_area.y) as usize, mx - self.diff_area.x);
             if self.diff.is_file_row(i) && col < 2 {
                 style::lit(buf, Rect { x: self.diff_area.x, y: my, width: 2, height: 1 });
-            } else if let Some((x, _)) = self.diff.plus_at(i).filter(|&(x, _)| col >= x && col < x + 3) {
-                style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: 3, height: 1 });
+            } else if let Some((x, _)) = self.diff.plus_at(i).filter(|&(x, _)| col >= x && col < x + NOTE_W) {
+                style::lit(buf, Rect { x: self.diff_area.x + x, y: my, width: NOTE_W, height: 1 });
             }
         }
         // the old and new sides have no line between them: one shows where the mouse can drag it
@@ -296,7 +299,7 @@ impl App {
             (true, _) if self.state.op.is_some() => (vec![format!("Continue {}", self.state.op.unwrap_or_default().to_lowercase()), "Continue".into()], "C", bold),
             (true, 0) if self.state.changed > 0 => (vec!["Commit all changes".into(), "Commit all".into()], "C", bold),
             (true, 0) => (vec!["Nothing to commit".into(), "No changes".into()], "", style::chrome()),
-            (true, n) => (vec![format!("Commit {n} staged"), format!("Commit {n}")], "C", bold),
+            (true, n) => (vec![format!("Commit {}", crate::plural(n, "staged file")), format!("Commit {}", crate::plural(n, "file")), "Commit".into()], "C", bold),
         };
         let block = Block::bordered().border_style(style::chrome());
         let inner = block.inner(boxr);
@@ -338,6 +341,7 @@ impl App {
         style::scrollbar(buf, (self.pane_bar.x, self.pane_bar.y), h, self.git_rows.len(), self.git_scroll, &[], hot);
         let shown_commit = self.commit();
         let shown_stash = self.shown_stash().map(|s| s.hash.clone());
+        let mut buttons = vec![];
         for (y, row) in self.git_rows.iter().enumerate().skip(self.git_scroll).take(h) {
             let r = Rect { y: list.y + (y - self.git_scroll) as u16, height: 1, ..list };
             let cursor = focused && y == self.git_sel;
@@ -363,20 +367,35 @@ impl App {
                         "Stashes" => bold.fg(style::STASH),
                         _ => bold,
                     };
+                    // older ones are read when the list is scrolled to its end
+                    let more = *t == "History" && self.file_log.as_ref().is_some_and(|l| l.more);
                     // the lists are cut at 30 and 300: those counts would not be the number of commits
                     let count = match *t {
                         // "Commits" are the pushed ones of the newest 30: not a number worth showing
                         "Commits" => String::new(),
                         // not all of them are read yet
                         "To pull" | "Not pushed" if *n >= self.commit_limit => String::new(),
-                        // older ones are read when the list is scrolled to its end
-                        "History" if self.file_log.as_ref().is_some_and(|l| l.more) => format!("{n}+"),
+                        _ if more => format!("{n}+"),
                         _ => n.to_string(),
                     };
                     let title = match &self.file_log {
                         Some(l) if *t == "History" => format!(" History of {}{} ", l.rel.rsplit('/').next().unwrap_or(&l.rel), if l.dir { "/" } else { "" }),
                         _ => format!(" {t} "),
                     };
+                    // the count says what it counts, where the heading does not ("Stashes" and "Files" do)
+                    let unit = match *t {
+                        "Conflicts" | "Staged" | "Changes" => "file",
+                        "To pull" | "Not pushed" | "History" => "commit",
+                        _ => "",
+                    };
+                    let with_unit = match unit {
+                        "" => count.clone(),
+                        _ if count.is_empty() => String::new(),
+                        u if more => format!("{count} {u}s"),
+                        u => crate::plural(*n, u),
+                    };
+                    // a narrow pane has room for the number only
+                    let count = if title.chars().count() + with_unit.chars().count() < r.width as usize { with_unit } else { count };
                     let room = (r.width as usize).saturating_sub(count.chars().count() + 1);
                     let mut spans = style::fit(vec![Span::styled(title, color)], room);
                     spans.push(Span::styled(count, style::chrome()));
@@ -392,6 +411,8 @@ impl App {
                     let dir = file.path.strip_suffix(&name).unwrap_or("").trim_end_matches('/').to_string();
                     // a folded file is one you have read: its name and counts are grey
                     let read = self.diff.is_folded(*i);
+                    // the indent, the status letter and the name
+                    let name_w = 4 + unicode_width::UnicodeWidthStr::width(name.as_str());
                     let left = vec![
                         indent(),
                         Span::styled(format!("{} ", file.status), Style::new().fg(style::status(file.status))),
@@ -399,26 +420,46 @@ impl App {
                         Span::styled(if dir.is_empty() { String::new() } else { format!("  {dir}") }, style::chrome()),
                     ];
                     let tint = |c| if read { style::chrome() } else { Style::new().fg(c) };
-                    let mut right = vec![];
+                    let mut counts = vec![];
                     if file.binary {
-                        right.push(Span::styled("binary", style::chrome()));
+                        counts.push(Span::styled("binary", style::chrome()));
                     }
                     if file.added > 0 {
-                        right.push(Span::styled(format!("+{}", file.added), tint(style::ADD)));
+                        counts.push(Span::styled(format!("+{}", file.added), tint(style::ADD)));
                     }
                     if file.removed > 0 {
-                        right.push(Span::styled(format!(" −{}", file.removed), tint(style::DEL)));
+                        counts.push(Span::styled(format!(" −{}", file.removed), tint(style::DEL)));
                     }
-                    // a button to stage or unstage, on the row the keys or the mouse are on
+                    // a button to stage or unstage, on the row the keys or the mouse are on.
+                    // It is a word: + and − on this row are the lines added and removed
                     let button = match file.section {
                         _ if !cursor && self.git_hover != Some(y) => "",
-                        Section::Staged => "−",
+                        Section::Staged => "[unstage]",
+                        Section::Conflicts => "[mark resolved]",
                         Section::Commit => "",
-                        _ => "+",
+                        Section::Changes => "[stage]",
                     };
-                    // lit while the mouse is on the button itself
-                    let on = self.mouse.is_some_and(|(mx, my)| my == r.y && mx + 3 >= r.x + r.width && mx < r.x + r.width);
-                    right.push(Span::styled(format!(" {button:1} "), if on && !button.is_empty() { st.add_modifier(Modifier::REVERSED) } else { st }));
+                    counts.push(Span::raw("  "));
+                    let wide = |spans: &[Span]| spans.iter().map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                    let bw = button.chars().count() as u16;
+                    // where the name, the button and the counts do not all fit, the counts go:
+                    // the diff's header has them too
+                    if !button.is_empty() && name_w + 1 + bw as usize + 1 + wide(&counts) > r.width as usize {
+                        counts.clear();
+                        counts.push(Span::raw("  "));
+                    }
+                    let mut right = vec![];
+                    if !button.is_empty() {
+                        // left of the counts, which stay in their column
+                        let rw = wide(&counts);
+                        let at = Rect { x: (r.x + r.width).saturating_sub(rw as u16 + 1 + bw).max(r.x), width: bw, ..r };
+                        // lit while the mouse is on the button itself
+                        let on = self.over(at);
+                        right.push(Span::styled(button, if on { st.add_modifier(Modifier::REVERSED) } else { st.patch(style::chrome()) }));
+                        right.push(Span::raw(" "));
+                        buttons.push(at);
+                    }
+                    right.extend(counts);
                     draw(buf, st, left, right);
                 }
                 GitRow::Stash(i) => {
@@ -458,6 +499,7 @@ impl App {
                 }
             }
         }
+        self.stage_buttons = buttons;
         // a lighter background under the mouse where a click opens something
         if self.over(self.commit_box) {
             style::hover(buf, self.commit_box);
@@ -473,11 +515,18 @@ impl App {
             (self.push_button, self.pull_button) = (Rect::default(), Rect::default());
             return;
         }
-        let mut push = format!("↑ Push{}", if self.state.ahead > 0 { format!(" {}", self.state.ahead) } else { String::new() });
-        if !self.state.upstream {
-            push = "↑ Publish".into();
-        }
-        let pull = format!("↓ Pull{}", if self.state.behind > 0 { format!(" {}", self.state.behind) } else { String::new() });
+        // each count says it counts commits; a narrow pane has room for the numbers only
+        let labels = |unit: bool| {
+            let count = |n: u32| match (n, unit) {
+                (0, _) => String::new(),
+                (n, true) => format!(" {}", crate::plural(n as usize, "commit")),
+                (n, false) => format!(" {n}"),
+            };
+            let push = if self.state.upstream { format!("↑ Push{}", count(self.state.ahead)) } else { "↑ Publish".to_string() };
+            (push, format!("↓ Pull{}", count(self.state.behind)))
+        };
+        let (push, pull) = labels(true);
+        let (push, pull) = if push.chars().count() + pull.chars().count() + 3 <= footer.width as usize { (push, pull) } else { labels(false) };
         let push_st = if self.state.ahead > 0 || !self.state.upstream { bold.fg(style::MOD) } else { style::chrome() };
         let pull_st = if self.state.behind > 0 { bold.fg(style::REMOTE) } else { style::chrome() };
         self.push_button = Rect { x: footer.x + 1, width: push.chars().count() as u16, ..footer };
@@ -839,8 +888,8 @@ impl App {
                     self.git_sel = i;
                     // the selection stays on this row's commit when opening it puts other rows above
                     self.git_key = self.git_key_at(&self.git_rows, i).map(|k| (i, k));
-                    // the + or − button at the right edge stages or unstages
-                    let on_button = m.column + 3 >= self.git_list.x + self.git_list.width;
+                    // the button on the row stages or unstages
+                    let on_button = self.stage_buttons.iter().any(|b| b.contains((m.column, m.row).into()));
                     if let Some(GitRow::File(f)) = self.git_rows.get(i).cloned() {
                         self.diff.goto_file(f);
                         if on_button {
@@ -855,10 +904,10 @@ impl App {
                 } else if inside(self.diff_area) {
                     self.focus = Focus::Diff;
                     let i = self.diff.scroll + (m.row - self.diff_area.y) as usize;
-                    // the [+] button adds a note on its line
+                    // the note button adds a note on its line
                     if let Some((x, left)) = self.diff.plus_at(i) {
                         let col = m.column - self.diff_area.x;
-                        if col >= x && col < x + 3 {
+                        if col >= x && col < x + NOTE_W {
                             self.diff.anchor = None;
                             self.diff.select_row(m.row - self.diff_area.y);
                             self.left = left;
