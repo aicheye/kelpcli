@@ -52,6 +52,12 @@ impl File {
         Some(if old.starts_with('"') { unquote(old) } else { old.to_string() })
     }
 
+    /// The object git keeps the old side's text in. None for a new file.
+    pub fn old_blob(&self) -> Option<&str> {
+        let ids = self.head.iter().find_map(|l| l.strip_prefix("index "))?;
+        ids.split("..").next().filter(|id| id.chars().any(|c| c != '0'))
+    }
+
     /// A patch holding only hunk `h`, for `git apply`, or `git apply -R`
     /// with `reverse`.
     pub fn patch(&self, h: usize, reverse: bool) -> String {
@@ -382,6 +388,15 @@ fn diff(args: &[&str]) -> Result<String> {
         bail!("{}", message(&out.stderr, args));
     }
     Ok(text(&out.stdout))
+}
+
+/// The lines of the object `id`, as a diff shows them.
+pub fn blob(id: &str) -> Result<Vec<String>> {
+    let out = Command::new("git").args(["cat-file", "blob", id]).output().context("running git")?;
+    if !out.status.success() {
+        bail!("{}", message(&out.stderr, &["cat-file"]));
+    }
+    Ok(text(&out.stdout).split_terminator('\n').map(|l| latin(l.strip_suffix('\r').unwrap_or(l))).collect())
 }
 
 const DIFF: [&str; 4] = ["diff", "--no-color", "--no-ext-diff", "-U3"];

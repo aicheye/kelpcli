@@ -82,6 +82,15 @@ pub enum Act {
     DeleteNote,
     Fold(bool),
     FoldAll,
+    /// the file under the cursor is read: folds it and goes to the next one that is not
+    ReadNext,
+    /// shows only what is new since each file was read
+    Unread,
+    /// more unchanged lines around the hunk, or fewer
+    Around(bool),
+    /// how the diff is laid out: columns, long lines, whitespace
+    Layout,
+    ToggleWrap,
     ToggleView,
     ToggleFiles,
     Reload,
@@ -191,8 +200,9 @@ pub fn palette(app: &App) -> Vec<Item> {
             v.extend([
                 item("Fold or unfold file", "left or right", Act::Fold(!folded)),
                 item("Fold or unfold all files", "=", Act::FoldAll),
-                item("Two columns or one", "|", Act::ToggleView),
-                item("Hide or show whitespace changes", "", Act::ToggleSpace),
+                item("Mark file read, go to the next one not read", "f", Act::ReadNext),
+                item("More or fewer lines around the hunk", "+ or -", Act::Around(true)),
+                item("Layout: columns, wrap long lines, hide whitespace changes", "", Act::Layout),
                 item("Show or hide git pane", "ctrl+b", Act::ToggleFiles),
                 item("New file or folder (end with /)", "", Act::Create),
                 item("Working tree", "alt+home", Act::WorkingTree),
@@ -216,6 +226,7 @@ pub fn palette(app: &App) -> Vec<Item> {
             item("Branches: switch, new, merge, delete", "B", Act::Branches),
             item("Worktrees: open, new, remove", "W", Act::Worktrees),
             item("Log", "L", Act::Log),
+            item("New since you read it", "R", Act::Unread),
             item("History of this file", "H", Act::FileLog),
             item("Stash changes", "S", Act::Stash),
         ]);
@@ -359,6 +370,15 @@ fn lines(args: &[&str]) -> Result<Vec<String>> {
 }
 
 impl App {
+    /// The diff that holds what is not read yet.
+    pub fn read_args(&mut self) -> Result<Vec<String>> {
+        // a file written from here on was not read
+        self.loaded_at = std::time::SystemTime::now();
+        let args = self.read.trees()?.to_vec();
+        self.labels.insert(args.clone(), "New since you read it".into());
+        Ok(args)
+    }
+
     /// The diff for checkpoint `c`: from it to the next checkpoint, or to
     /// the files now when it is the newest.
     pub fn checkpoint_args(&mut self, c: &str) -> Result<Vec<String>> {
@@ -376,6 +396,9 @@ impl App {
 
     /// The commit shown, when the view is one commit.
     pub fn commit(&self) -> Option<String> {
+        if self.is_review() {
+            return None;
+        }
         commit_in(&self.args)
     }
 
@@ -635,7 +658,7 @@ impl App {
             }
             Act::CommitInEditor => self.pending = Some(vec!["git".into(), "commit".into()]),
             Act::Amend => {
-                let msg = git::git(&["log", "-1", "--format=%s"])?.trim().to_string();
+                let msg = git::git(&["log", "-1", "--format=%B"])?.trim().to_string();
                 self.start_input(InputKind::Amend, msg);
             }
             Act::Push => {
@@ -1108,7 +1131,9 @@ impl App {
                 }
                 self.view = View::Changes;
                 self.focus = crate::Focus::Diff;
-                if !self.diff.goto_note(&id) {
+                let mut found = false;
+                self.folding(|d| found = d.goto_note(&id))?;
+                if !found {
                     // the file has no changes to show the note under
                     let path = std::path::Path::new(&self.state.root).join(&n.file);
                     self.toast(format!("{} has no changes here, so the note shows only in this list", n.file), false);
@@ -1127,15 +1152,52 @@ impl App {
                 return Ok(());
             }
             Act::Fold(fold) => {
-                self.diff.fold_cursor(fold);
-                return Ok(());
+                return self.folding(|d| d.fold_cursor(fold));
             }
             Act::FoldAll => {
-                self.diff.fold_all();
-                return Ok(());
+                return self.folding(|d| d.fold_all());
             }
             Act::ToggleView => {
                 self.diff.toggle_mode();
+                return Ok(());
+            }
+            Act::ToggleWrap => {
+                let wrap = !self.diff.wrap;
+                self.diff.set_wrap(wrap);
+                self.toast(if wrap { "Long lines wrap; w cuts them again" } else { "Long lines are cut; w wraps them" }, false);
+                return Ok(());
+            }
+            Act::Layout => {
+                // each row says what it does now
+                let split = self.diff.mode == crate::diff::Mode::Split;
+                let hidden = git::HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed);
+                let items = vec![
+                    item(if split { "Show the old and new lines in one column" } else { "Show the old and new side in two columns" }, "|", Act::ToggleView),
+                    item(if self.diff.wrap { "Cut long lines" } else { "Wrap long lines" }, "w", Act::ToggleWrap),
+                    item(if hidden { "Show whitespace changes" } else { "Hide whitespace changes" }, "", Act::ToggleSpace),
+                ];
+                self.picker = Some(Picker::new("Layout", items));
+                return Ok(());
+            }
+            Act::Around(more) => {
+                if !self.diff.more_around(more)? {
+                    self.toast(if more { "No more lines around this hunk" } else { "Only the changed lines and three around them show" }, false);
+                }
+                return Ok(());
+            }
+            Act::ReadNext => return self.read_next(),
+            Act::Unread => {
+                if self.read.is_empty() {
+                    bail!("No file is marked read yet. In Changes, f marks one; R then shows what changed after it");
+                }
+                let args = self.read_args()?;
+                if args[0] == args[1] {
+                    bail!("Nothing is new: you have read every change");
+                }
+                self.review = Some(args.clone());
+                self.review_fresh = true;
+                self.focus = crate::Focus::Diff;
+                self.navigate(args)?;
                 return Ok(());
             }
             Act::ToggleFiles => {

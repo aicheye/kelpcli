@@ -90,6 +90,7 @@ pub fn load(app: &mut App) {
     if v["unified"].as_bool() == Some(app.diff.mode == Mode::Split) {
         app.diff.toggle_mode();
     }
+    app.diff.set_wrap(v["wrap"].as_bool() == Some(true));
     if let Some(h) = v["hidden"].as_bool() {
         app.browse.hidden = h;
         app.browse.apply_filter();
@@ -105,6 +106,7 @@ pub fn save(app: &App) {
         "files_left": app.browse.borders[0],
         "files_right": app.browse.borders[1],
         "unified": app.diff.mode == Mode::Unified,
+        "wrap": app.diff.wrap,
         "hidden": app.browse.hidden,
     });
     let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));

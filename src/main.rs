@@ -15,6 +15,7 @@ mod notes;
 mod picker;
 mod pr;
 mod preview;
+mod read;
 mod settings;
 mod style;
 mod syntax;
@@ -190,6 +191,16 @@ pub struct App {
     checking: Option<(u64, std::sync::mpsc::Receiver<Check>)>,
     /// what the diff shows, for the top bar: git is asked once, not on every draw
     title: Option<(Vec<String>, String)>,
+    /// which files the user has read, and in which version
+    read: read::Read,
+    /// the diff that shows what is new since then, while it was the last one made
+    review: Option<Vec<String>>,
+    /// that diff was made just now: the next reload keeps it
+    review_fresh: bool,
+    /// when the files on screen were read from disk
+    loaded_at: std::time::SystemTime,
+    /// the next reload of the working tree folds the files that are read
+    refold: bool,
     /// set by `show`: the next reload loads a diff other than the one on screen
     other_diff: bool,
     checked: Instant,
@@ -248,10 +259,59 @@ struct Input {
     /// cursor position in chars
     pos: usize,
     at: Rect,
+    /// in a commit message: the part not being typed, and the cursor in it.
+    /// That is the description, or the subject while `body` is set
+    other: (String, usize),
+    body: bool,
     /// the text is the last search, put in by kelp: typing replaces it
     fresh: bool,
     /// the search text has no match
     missed: bool,
+}
+
+impl Input {
+    fn is_message(&self) -> bool {
+        matches!(self.kind, InputKind::Commit { .. } | InputKind::Amend)
+    }
+
+    /// The whole commit message: the subject, an empty line and the description.
+    fn message(&self) -> String {
+        let (subject, body) = if self.body { (&self.other.0, &self.text) } else { (&self.text, &self.other.0) };
+        join_message(subject, body)
+    }
+
+    /// Goes between the subject and the description.
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.text, &mut self.other.0);
+        std::mem::swap(&mut self.pos, &mut self.other.1);
+        self.body = !self.body;
+    }
+
+    /// Puts `t` in at the cursor.
+    fn insert(&mut self, t: &str) {
+        let b = self.text.char_indices().nth(self.pos).map_or(self.text.len(), |(i, _)| i);
+        self.text.insert_str(b, t);
+        self.pos += t.chars().count();
+    }
+
+    /// The first and last cursor position on the cursor's line.
+    fn line(&self) -> (usize, usize) {
+        let c: Vec<char> = self.text.chars().collect();
+        let a = c[..self.pos].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+        (a, c[self.pos..].iter().position(|c| *c == '\n').map_or(c.len(), |i| self.pos + i))
+    }
+}
+
+fn join_message(subject: &str, body: &str) -> String {
+    match body.trim() {
+        "" => subject.trim().to_string(),
+        _ => format!("{}\n\n{}", subject.trim(), body.trim_start_matches('\n').trim_end()),
+    }
+}
+
+/// A commit message as its subject and its description.
+fn split_message(text: &str) -> (&str, &str) {
+    text.split_once('\n').map_or((text, ""), |(s, b)| (s, b.trim_start_matches('\n')))
 }
 
 impl App {
@@ -259,6 +319,19 @@ impl App {
         if !self.in_git {
             return Ok(());
         }
+        // what is new since the files were read depends on the files now
+        let at = if self.is_review() && !std::mem::take(&mut self.review_fresh) {
+            let args = self.read_args()?;
+            if self.history.get(self.hpos) == Some(&self.args) {
+                self.history[self.hpos] = args.clone();
+            }
+            (self.review, self.args) = (Some(args.clone()), args);
+            self.loaded_at
+        } else if self.is_review() {
+            self.loaded_at
+        } else {
+            std::time::SystemTime::now()
+        };
         // git runs in parallel: one process after another took most of a reload. What the check
         // for outside changes compares is read before the diff, so no change falls between them
         let (state, fingerprint, stashes) = std::thread::scope(|s| {
@@ -290,11 +363,24 @@ impl App {
         let visual = self.diff.visual;
         let old = std::mem::replace(&mut self.diff, Diff::new(vec![], style::Tints::detect_cached()));
         // a folded file that changed since it was folded is open again: say which
-        let (mut d, opened) = Diff::replacing(old, files, self.store.notes.clone());
+        let (mut d, mut opened) = Diff::replacing(old, files, self.store.notes.clone());
+        self.loaded_at = at;
+        let review = self.is_review();
+        if self.args.is_empty() || review {
+            // a file with a part staged has another diff, and is still as it was read
+            let same = self.read.same(opened.iter().map(String::as_str));
+            opened.retain(|p| !same.contains(p));
+            d.fold_paths(&same);
+        }
+        if self.args.is_empty() && std::mem::take(&mut self.refold) {
+            let changed: std::collections::HashSet<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+            self.read.forget_committed(&changed);
+            d.fold_paths(&self.read.same(changed.into_iter()));
+        }
         if self.args.is_empty() && !opened.is_empty() {
             let names: Vec<&str> = opened.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
             let more = if opened.len() > 3 { format!(" and {} more", opened.len() - 3) } else { String::new() };
-            self.toast(format!("Changed since you folded it: {}{more}", names.join(", ")), false);
+            self.toast(format!("Changed since you read it: {}{more}. R shows only what is new", names.join(", ")), false);
         }
         // a conflicted file that was fixed reads differently: its markers are gone
         for f in d.files.iter().filter(|f| f.status == 'U') {
@@ -311,6 +397,7 @@ impl App {
             d.restore(&c);
         }
         self.diff = d;
+        self.name_changed();
         Ok(())
     }
 
@@ -345,6 +432,7 @@ impl App {
         if args != self.args {
             self.args = args;
             self.other_diff = true;
+            self.refold = true;
             self.diff.cursor = 0;
             self.diff.scroll = 0;
             self.diff.left = 0;
@@ -412,6 +500,8 @@ impl App {
             self.commit_limit = 50;
             self.store = notes::Store::open_or_empty(std::path::Path::new("."));
             self.agents = agents::Watch::new(&self.store.path);
+            self.read = read::Read::open(&self.store.path, std::path::Path::new(&root));
+            self.refold = true;
             self.args.clear();
             self.history = vec![vec![]];
             self.hpos = 0;
@@ -590,6 +680,7 @@ impl App {
                     }
                     Ok(s) => {
                         if done == "Committed" {
+                            self.refold = true;
                             self.draft = None;
                         }
                         self.toast(format!("{done}: {s}").trim_end_matches(": ").trim_start_matches(": ").to_string(), false)
@@ -636,7 +727,7 @@ impl App {
     /// Asks git on a thread whether something changed, so keys do not wait for it.
     fn start_check(&mut self) {
         // another commit or a stash on screen does not change
-        if !self.in_git || self.checking.is_some() || (self.view == View::Changes && !self.args.is_empty()) {
+        if !self.in_git || self.checking.is_some() || (self.view == View::Changes && !self.args.is_empty() && !self.is_review()) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -667,7 +758,7 @@ impl App {
             return Ok(());
         }
         match (self.view, c.files) {
-            (View::Changes, _) if self.args.is_empty() && self.job.is_none() && c.fingerprint != self.fingerprint => self.reload()?,
+            (View::Changes, _) if (self.args.is_empty() || self.is_review()) && self.job.is_none() && c.fingerprint != self.fingerprint => self.reload()?,
             (View::Files | View::Edit, Some((state, letters))) => {
                 self.state = state;
                 self.browse.set_letters(letters);
@@ -714,7 +805,7 @@ impl App {
             InputKind::Note { ref anchor, ref reply_to } if self.view == View::Changes => {
                 let side = anchor.as_ref().map_or("new", |a| a.1);
                 let (x, w) = self.diff.box_for(side, reply_to.is_some());
-                let below = self.diff.cursor.saturating_sub(self.diff.scroll) as u16 + 1;
+                let below = (self.diff.cursor + self.diff.wraps(self.diff.cursor)).saturating_sub(self.diff.scroll) as u16 + 1;
                 // a reply goes under the whole thread, so step past its rows
                 let below = if reply_to.is_some() { below + self.diff.note_rows_below() } else { below };
                 Rect { x: self.diff_area.x + x, y: self.diff_area.y + below, width: w, height: 3 }
@@ -728,7 +819,14 @@ impl App {
             _ => self.anchor(),
         };
         let fresh = matches!(kind, InputKind::Find | InputKind::Search | InputKind::Replace { .. }) && !text.is_empty();
-        self.input = Some(Input { kind, text, pos, at, fresh, missed: false });
+        let mut inp = Input { kind, text, pos, at, other: Default::default(), body: false, fresh, missed: false };
+        if inp.is_message() {
+            let (subject, body) = split_message(&inp.text);
+            inp.other = (body.to_string(), body.chars().count());
+            inp.text = subject.to_string();
+            inp.pos = inp.text.chars().count();
+        }
+        self.input = Some(inp);
     }
 
     /// Lists the lines that hold `text`, in the repository or, outside one, under the folder open in Files.
@@ -798,7 +896,8 @@ impl App {
             }
             _ => {}
         }
-        let text = inp.text.trim();
+        let message = if inp.is_message() { inp.message() } else { String::new() };
+        let text = if inp.is_message() { message.as_str() } else { inp.text.trim() };
         if let InputKind::GoLine = inp.kind {
             if text.is_empty() {
                 return Ok(());
@@ -853,8 +952,10 @@ impl App {
                 self.job = Some((jobs::Job::git("Committing", &["commit", "-m", &text]), "Committed".into()));
             }
             InputKind::Amend => {
-                // an unchanged first line keeps the whole message, its other lines too
-                let same = git::git(&["log", "-1", "--format=%s"]).is_ok_and(|s| s.trim() == text);
+                let same = git::git(&["log", "-1", "--format=%B"]).is_ok_and(|s| {
+                    let (subject, body) = split_message(s.trim());
+                    join_message(subject, body) == text
+                });
                 let text = text.to_string();
                 let args: &[&str] = if same { &["commit", "--amend", "--no-edit"] } else { &["commit", "--amend", "-m", &text] };
                 self.job = Some((jobs::Job::git("Amending", args), "Amended".into()));
@@ -884,10 +985,43 @@ impl App {
                     self.browse.clear_filter();
                 }
                 if matches!(inp.kind, InputKind::Commit { .. }) {
-                    self.draft = Some(inp.text.clone()).filter(|t| !t.trim().is_empty());
+                    self.draft = Some(inp.message()).filter(|t| !t.trim().is_empty());
                 }
                 self.input = None;
                 return Ok(());
+            }
+            KeyCode::Tab | KeyCode::BackTab if inp.is_message() => {
+                inp.swap();
+                return Ok(());
+            }
+            KeyCode::Char('s') if inp.is_message() && k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if inp.body {
+                    inp.swap();
+                }
+                return self.input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            KeyCode::Enter if inp.body => inp.insert("\n"),
+            // up and down go from line to line, and past the first one to the subject
+            KeyCode::Down if inp.is_message() && !inp.body => inp.swap(),
+            KeyCode::Up if inp.body => {
+                let (a, _) = inp.line();
+                if a == 0 {
+                    inp.swap();
+                } else {
+                    let col = inp.pos - a;
+                    inp.pos = a - 1;
+                    let (a, b) = inp.line();
+                    inp.pos = (a + col).min(b);
+                }
+            }
+            KeyCode::Down if inp.body => {
+                let (a, b) = inp.line();
+                if b < inp.text.chars().count() {
+                    let col = inp.pos - a;
+                    inp.pos = b + 1;
+                    let (a, b) = inp.line();
+                    inp.pos = (a + col).min(b);
+                }
             }
             KeyCode::Enter if matches!(inp.kind, InputKind::Find) => {
                 // enter finds the next match and keeps the box, as in desktop editors
@@ -932,8 +1066,8 @@ impl App {
             }
             KeyCode::Left => inp.pos = inp.pos.saturating_sub(1),
             KeyCode::Right => inp.pos = (inp.pos + 1).min(inp.text.chars().count()),
-            KeyCode::Home => inp.pos = 0,
-            KeyCode::End => inp.pos = inp.text.chars().count(),
+            KeyCode::Home => inp.pos = inp.line().0,
+            KeyCode::End => inp.pos = inp.line().1,
             KeyCode::Backspace if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 return self.input_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
             }
@@ -957,17 +1091,17 @@ impl App {
                 while a > 0 && chars[a - 1] == ' ' {
                     a -= 1;
                 }
-                while a > 0 && chars[a - 1] != ' ' {
+                while a > 0 && !chars[a - 1].is_whitespace() {
                     a -= 1;
                 }
+                // at the start of a line it joins the line before
+                a -= usize::from(a == inp.pos && a > 0);
                 inp.text = chars[..a].iter().chain(&chars[inp.pos..]).collect();
                 inp.pos = a;
             }
             // a letter with ctrl or alt held is a command, not text
             KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::CONTROL) == k.modifiers.contains(KeyModifiers::ALT) => {
-                let b = byte(&inp.text, inp.pos);
-                inp.text.insert(b, c);
-                inp.pos += 1;
+                inp.insert(&c.to_string());
             }
             _ => {}
         }
@@ -1024,10 +1158,27 @@ impl App {
         let w = inp.at.width.max(title.chars().count() as u16 + 4).min(screen.width);
         // the text wraps at spaces and the box grows, up to 8 lines
         let room = w.saturating_sub(4).max(1) as usize;
-        let chars: Vec<char> = inp.text.chars().collect();
-        let ranges = wrap_ranges(&chars, room);
-        let cur = ranges.iter().position(|&(a, b)| inp.pos >= a && (inp.pos < b || b == chars.len())).unwrap_or(0);
-        let lines = ranges.len().min(8);
+        // the rows of the box, and the cursor's place in them
+        let part = |text: &str, pos: usize| {
+            let chars: Vec<char> = text.chars().collect();
+            let ranges = wrap_ranges(&chars, room);
+            let cur = ranges.iter().rposition(|&(a, _)| a <= pos).unwrap_or(0);
+            let rows: Vec<String> = ranges.iter().map(|&(a, b)| chars[a..b].iter().collect()).collect();
+            (rows, cur, pos.saturating_sub(ranges[cur].0))
+        };
+        let (mut rows, mut cur, cx) = part(&inp.text, inp.pos);
+        // a commit's description goes under a line below its subject
+        let mut rule = None;
+        if inp.is_message() && (inp.body || !inp.other.0.is_empty()) {
+            let (other, ..) = part(&inp.other.0, 0);
+            let (top, below) = if inp.body { (other, rows) } else { (rows, other) };
+            rule = Some(top.len());
+            cur += if inp.body { top.len() + 1 } else { 0 };
+            rows = top;
+            rows.push("─".repeat(room));
+            rows.extend(below);
+        }
+        let lines = rows.len().min(if rule.is_some() { 14 } else { 8 }).min(screen.height.saturating_sub(2).max(1) as usize);
         let first = (cur + 1).saturating_sub(lines);
         let h = lines as u16 + 2;
         let x = inp.at.x.min(screen.width.saturating_sub(w));
@@ -1049,7 +1200,8 @@ impl App {
                         InputKind::Replace { .. } if inp.missed => " no match | esc: cancel ",
                         InputKind::Replace { .. } => " enter: next step | esc: cancel ",
                         InputKind::ReplaceWith { .. } => " enter: replace all | esc: cancel ",
-                        InputKind::Commit { .. } | InputKind::Amend => " enter: commit | esc: cancel ",
+                        InputKind::Commit { .. } | InputKind::Amend if inp.body => " enter: new line | ctrl+s: commit | tab: subject ",
+                        InputKind::Commit { .. } | InputKind::Amend => " enter: commit | tab: description | esc: cancel ",
                         InputKind::NewBranch { .. } | InputKind::NewWorktree | InputKind::Create => " enter: create | esc: cancel ",
                         InputKind::Rename | InputKind::RenameBranch(_) => " enter: rename | esc: cancel ",
                         InputKind::GoTo => " enter: go | esc: cancel ",
@@ -1062,13 +1214,12 @@ impl App {
         let inner = block.inner(r);
         block.render(r, buf);
         let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
-        for (i, &(a, b)) in ranges.iter().skip(first).take(lines).enumerate() {
-            let line: String = chars[a..b].iter().collect();
+        for (i, line) in rows.iter().enumerate().skip(first).take(lines) {
             // the last search shows as selected until a key keeps or replaces it
-            let st = if inp.fresh { Style::new().bg(style::SEL) } else { Style::new() };
-            Line::styled(line, st).render(Rect { y: inner.y + i as u16, height: 1, ..inner }, buf);
+            let st = if inp.fresh { Style::new().bg(style::SEL) } else if rule == Some(i) { style::chrome() } else { Style::new() };
+            Line::styled(line.as_str(), st).render(Rect { y: inner.y + (i - first) as u16, height: 1, ..inner }, buf);
         }
-        let (cy, cx) = (cur - first, inp.pos - ranges[cur].0);
+        let cy = cur - first;
         f.set_cursor_position((inner.x + cx as u16, inner.y + cy as u16));
     }
 
@@ -1135,6 +1286,14 @@ impl App {
             View::Changes if !self.in_git => String::new(),
             View::Changes if git::HIDE_SPACE.load(std::sync::atomic::Ordering::Relaxed) => format!("{}, whitespace hidden", self.view_name()),
             View::Changes => self.view_name(),
+        };
+        // how far the review is, once a file is marked read
+        let right = match self.view {
+            View::Changes if self.in_git && !self.diff.folded.is_empty() => {
+                let (read, n) = self.diff.files_read();
+                format!("{right}  {} of {} read", read.len(), plural(n, "file"))
+            }
+            _ => right,
         };
         // a long name on the right is cut, so the branch on the left stays whole
         let most = (rest.width as usize * 6 / 10).max(20);
@@ -1385,7 +1544,7 @@ impl App {
             KeyCode::F(5) => Act::Reload,
             KeyCode::Char('?') => Act::Palette,
             KeyCode::Char('q') => Act::Quit,
-            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H')) if self.in_git => repo_act(c),
+            KeyCode::Char(c @ ('C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H' | 'R')) if self.in_git => repo_act(c),
             KeyCode::Char('1') => Act::Mode(View::Files),
             KeyCode::Char('2') => Act::Mode(View::Changes),
             KeyCode::Char('3') => Act::Mode(View::Edit),
@@ -1507,7 +1666,7 @@ impl App {
             // who last changed each line; H then opens the history on the cursor line's commit
             'b' => return self.act(Act::Blame),
             // capitals act on the whole repository, as on the other tabs
-            'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H' if self.in_git => return self.act(repo_act(c)),
+            'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H' | 'R' if self.in_git => return self.act(repo_act(c)),
             's' => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1526,14 +1685,23 @@ impl App {
 
     fn paste(&mut self, text: String) {
         if let Some(inp) = self.input.as_mut() {
-            let line = text.lines().next().unwrap_or("");
+            let line = text.split(['\n', '\r']).next().unwrap_or("");
             if std::mem::take(&mut inp.fresh) {
                 inp.text.clear();
                 inp.pos = 0;
             }
-            let b = inp.text.char_indices().nth(inp.pos).map_or(inp.text.len(), |(i, _)| i);
-            inp.text.insert_str(b, line);
-            inp.pos += line.chars().count();
+            if inp.body {
+                inp.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                return;
+            }
+            inp.insert(line);
+            // the rest of a whole commit message is its description
+            let whole = text.replace("\r\n", "\n").replace('\r', "\n");
+            let (_, rest) = split_message(&whole);
+            if inp.is_message() && !rest.trim().is_empty() {
+                inp.other.0 = join_message(&inp.other.0, rest).trim_start().to_string();
+                inp.other.1 = inp.other.0.chars().count();
+            }
         } else if self.view == View::Edit {
             if let Some(e) = self.editor.as_mut() {
                 e.paste_text(&text);
@@ -1557,7 +1725,10 @@ impl App {
                 if let Some(e) = self.editor.as_mut().filter(|_| finding) {
                     e.find("", false);
                 }
-                self.input = None;
+                // what was typed of a commit message comes back with C
+                if let Some(inp) = self.input.take().filter(|i| matches!(i.kind, InputKind::Commit { .. })) {
+                    self.draft = Some(inp.message()).filter(|t| !t.trim().is_empty());
+                }
             }
             return Ok(());
         }
@@ -1583,18 +1754,24 @@ impl App {
     }
 }
 
-/// Splits text into lines of at most `w` chars, breaking after a space
-/// when it can, as (start, end) char ranges that cover every char.
+/// Splits text into rows of at most `w` chars, as (start, end) char ranges. A row
+/// ends at a line break, which is in no row, or after a space when it can.
 fn wrap_ranges(chars: &[char], w: usize) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut a = 0;
-    while chars.len() - a > w {
-        let b = (a + 1..=a + w).rev().find(|&i| chars[i - 1] == ' ').unwrap_or(a + w);
-        out.push((a, b));
-        a = b;
+    loop {
+        let end = chars[a..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| a + i);
+        while end - a > w {
+            let b = (a + 1..=a + w).rev().find(|&i| chars[i - 1] == ' ').unwrap_or(a + w);
+            out.push((a, b));
+            a = b;
+        }
+        out.push((a, end));
+        if end == chars.len() {
+            return out;
+        }
+        a = end + 1;
     }
-    out.push((a, chars.len()));
-    out
 }
 
 /// Capital letters: actions on the whole repository, the same on every tab.
@@ -1610,6 +1787,7 @@ fn repo_act(c: char) -> Act {
         'K' => Act::Checkpoints,
         'W' => Act::Worktrees,
         'H' => Act::FileLog,
+        'R' => Act::Unread,
         _ => Act::Stash,
     }
 }
@@ -1822,12 +2000,15 @@ Keys (press ? in kelp for all of them):
     / find  v select  y copy  x cut  p paste  d delete  e edit
     in Changes: s stages the hunk under the cursor, a the whole file;
       with lines selected (v), s and d act on only those lines
+      f marks the file read (it folds) and goes to the next one not read
+      + and - show more or fewer lines around the hunk, w wraps long lines
     in a commit or checkpoint: d reverts the hunk (or selected lines) in your files
   capitals act on the whole repository, on every tab:
     C commit  A stage all  P push  U pull  F fetch  B branches  L log  S stash
     K checkpoints (saved at each agent prompt)  W worktrees
     H history of the file or folder under the cursor: its commits are listed in
       the git pane, → on one compares with it or restores the file from it
+    R what is new since you read it: only the changes after you marked a file read
   esc backs out one level; 1 2 3 switch tabs; q quits
   ctrl+z undoes on every tab (u does too, except while typing in the editor)
   the editor opens ready to type: ctrl+s saves, ctrl+z undoes, ctrl+f finds,
@@ -1979,6 +2160,11 @@ fn main() -> Result<()> {
         loads: 0,
         checking: None,
         title: None,
+        read: read::Read::open(&notes_file, &std::env::current_dir()?),
+        review: None,
+        review_fresh: false,
+        loaded_at: std::time::SystemTime::now(),
+        refold: true,
         other_diff: false,
         checked: Instant::now(),
         check_every: Duration::from_secs(1),
@@ -2038,3 +2224,30 @@ fn main() -> Result<()> {
 /// port open while the IDE test binds it again.
 #[cfg(test)]
 pub static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_message_has_a_subject_and_a_description() {
+        let mut i = Input { kind: InputKind::Commit { all: false }, text: "fix: it".into(), pos: 7, at: Rect::default(), other: Default::default(), body: false, fresh: false, missed: false };
+        assert_eq!(i.message(), "fix: it");
+        i.swap();
+        i.insert("- one\n- two\n");
+        assert_eq!((i.message().as_str(), i.line()), ("fix: it\n\n- one\n- two", (12, 12)));
+        // a message that comes back is split the same way
+        assert_eq!(split_message(&i.message()), ("fix: it", "- one\n- two"));
+        assert_eq!(split_message("fix: it"), ("fix: it", ""));
+    }
+
+    #[test]
+    fn text_wraps_at_spaces_and_line_breaks() {
+        let rows = |t: &str| {
+            let c: Vec<char> = t.chars().collect();
+            wrap_ranges(&c, 6).into_iter().map(|(a, b)| c[a..b].iter().collect::<String>()).collect::<Vec<_>>()
+        };
+        assert_eq!(rows("one two\n\nabcdefgh\n"), ["one ", "two", "", "abcdef", "gh", ""]);
+        assert_eq!(rows(""), [""]);
+    }
+}
