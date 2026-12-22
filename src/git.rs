@@ -433,8 +433,15 @@ pub fn load(args: &[String]) -> Result<Vec<File>> {
         }
         return Ok(files);
     }
-    let mut files = read(&["--cached"], Section::Staged)?;
-    for mut f in read(&[], Section::Changes)? {
+    let (staged, changes, new) = std::thread::scope(|s| {
+        let staged = s.spawn(|| read(&["--cached"], Section::Staged));
+        // -z prints names unquoted, so names with spaces or accents come through
+        let new = s.spawn(|| git(&["ls-files", "-z", "--others", "--exclude-standard"]));
+        let changes = read(&[], Section::Changes);
+        (staged.join().unwrap(), changes, new.join().unwrap())
+    });
+    let mut files = staged?;
+    for mut f in changes? {
         if f.status == 'U' {
             f.section = Section::Conflicts;
             files.insert(0, f);
@@ -442,8 +449,7 @@ pub fn load(args: &[String]) -> Result<Vec<File>> {
             files.push(f);
         }
     }
-    // -z prints names unquoted, so names with spaces or accents come through
-    for path in git(&["ls-files", "-z", "--others", "--exclude-standard"])?.split('\0').filter(|p| !p.is_empty()) {
+    for path in new?.split('\0').filter(|p| !p.is_empty()) {
         files.push(untracked(path));
     }
     Ok(files)
@@ -628,7 +634,11 @@ pub struct RepoState {
 }
 
 pub fn state() -> RepoState {
-    let mut st = RepoState { root: git(&["rev-parse", "--show-toplevel"]).unwrap_or_default().trim().into(), ..Default::default() };
+    // one line each: the top folder and the git folder
+    let dirs = git(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]).unwrap_or_default();
+    let mut dirs = dirs.lines();
+    let mut st = RepoState { root: dirs.next().unwrap_or_default().into(), ..Default::default() };
+    let gd = std::path::PathBuf::from(dirs.next().unwrap_or_default());
     let out = git(&["--no-optional-locks", "status", "--porcelain=v2", "--branch"]).unwrap_or_default();
     for l in out.lines() {
         if let Some(b) = l.strip_prefix("# branch.head ") {
@@ -650,8 +660,6 @@ pub fn state() -> RepoState {
         }
     }
     st.remote = st.upstream || git(&["remote"]).is_ok_and(|r| !r.trim().is_empty());
-    let gd = git(&["rev-parse", "--absolute-git-dir"]).unwrap_or_default();
-    let gd = std::path::Path::new(gd.trim());
     st.op = [
         ("MERGE_HEAD", "Merging"),
         ("rebase-merge", "Rebasing"),
@@ -749,7 +757,6 @@ pub fn details(hash: &str) -> Details {
     Details { hash: hash.to_string(), who, subject, body: body[..end].to_vec() }
 }
 
-/// How many commits a file's history lists.
 /// How many commits a list reads at a time once its end is scrolled to.
 pub const PAGE: usize = 100;
 
@@ -857,11 +864,16 @@ fn age_of(secs: u64) -> String {
 /// status, the size and modification time of every changed file, the stashes, and where
 /// HEAD and the local and remote branches point, which a push from a shell moves.
 pub fn fingerprint() -> String {
-    let out = git(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default();
-    let mut fp = out.clone();
-    fp += &git(&["stash", "list", "--format=%H"]).unwrap_or_default();
-    fp += &git(&["rev-parse", "HEAD"]).unwrap_or_default();
-    fp += &git(&["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"]).unwrap_or_default();
+    let (out, stash, refs) = std::thread::scope(|s| {
+        let stash = s.spawn(|| git(&["stash", "list", "--format=%H"]).unwrap_or_default());
+        let refs = s.spawn(|| {
+            let head = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+            head + &git(&["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"]).unwrap_or_default()
+        });
+        let out = git(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default();
+        (out, stash.join().unwrap_or_default(), refs.join().unwrap_or_default())
+    });
+    let mut fp = out.clone() + &stash + &refs;
     for entry in out.split('\0') {
         if let Some(path) = entry.get(3..)
             && let Ok(m) = std::fs::metadata(path) {
