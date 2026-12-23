@@ -22,6 +22,7 @@ mod read;
 mod settings;
 mod style;
 mod syntax;
+mod undo;
 
 use actions::Act;
 use anyhow::Result;
@@ -100,7 +101,8 @@ pub struct App {
     search_text: String,
     search_row: usize,
     undo: Vec<files::Undo>,
-    git_undos: Vec<actions::GitUndo>,
+    /// each with the top folder of its repository
+    git_undos: Vec<(String, undo::GitUndo)>,
     /// which list each undo step is in, newest last: true for git
     undo_order: Vec<bool>,
     /// the folder the Changes tab last matched, to follow the Files tab
@@ -930,6 +932,12 @@ impl App {
             }
             InputKind::NewBranch { from } => {
                 let mut args = vec!["switch", "-c", text];
+                // a branch made from origin/main is a new one: with origin/main as its
+                // upstream, a push would fail, or go to main
+                let remote = from.as_deref().filter(|f| git::run(&["show-ref", "--verify", "-q", &format!("refs/remotes/{f}")]).is_ok());
+                if remote.is_some_and(|f| f.split_once('/').is_none_or(|(_, name)| name != text)) {
+                    args.push("--no-track");
+                }
                 args.extend(from.as_deref());
                 git::run(&args)?;
                 self.toast(format!("Created and switched to {text}"), false);
@@ -1444,6 +1452,10 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
+        // nothing fits in less, and what is open stays as it is until there is room again
+        if area.width < 20 || area.height < 4 {
+            return f.render_widget("Window too small", area);
+        }
         let top = Rect { height: 1, ..area };
         let body = Rect { y: area.y + 1, height: area.height.saturating_sub(2), ..area };
         let status = Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area };
@@ -1676,8 +1688,7 @@ impl App {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
                 let staged = !git::git(&["diff", "--cached", "--name-only", "--", &rel])?.trim().is_empty();
-                self.save_index("stage");
-                if staged { git::run(&["restore", "--staged", "--", &rel])? } else { git::run(&["add", "--", &rel])? }
+                self.change_index("stage", |_| if staged { git::unstage(&rel) } else { git::run(&["add", "--", &rel]) })?;
                 self.toast(format!("{} {rel}", if staged { "Unstaged" } else { "Staged" }), false);
             }
             '1' => return self.act(Act::Mode(View::Files)),

@@ -326,12 +326,11 @@ impl App {
                 let Some(e) = sel else { return Ok(()) };
                 let p = e.path.to_string_lossy();
                 let staged = crate::git::git(&["diff", "--cached", "--name-only", "--", &p])?;
-                self.save_index("stage");
                 if staged.trim().is_empty() {
-                    crate::git::run(&["add", "-A", "--", &p])?;
+                    self.change_index("stage", |_| crate::git::run(&["add", "-A", "--", &p]))?;
                     self.toast(format!("Staged {}", e.name), false);
                 } else {
-                    crate::git::run(&["restore", "--staged", "--", &p])?;
+                    self.change_index("unstage", |_| crate::git::unstage(&p))?;
                     self.toast(format!("Unstaged {}", e.name), false);
                 }
                 self.browse.load();
@@ -349,7 +348,7 @@ impl App {
             Act::Undo => {
                 // the newest step, whether a file change or a stage
                 if self.undo_order.last() == Some(&true) {
-                    return self.git_undo();
+                    return self.git_undo(confirmed);
                 }
                 // a new file that has text in it by now is not thrown away without asking
                 if let (false, Some(Undo::Made(_, p))) = (confirmed, self.undo.last()) {

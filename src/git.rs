@@ -54,6 +54,11 @@ impl File {
         Some(if old.starts_with('"') { unquote(old) } else { old.to_string() })
     }
 
+    /// Another repository in this one: the change is the commit it is on.
+    pub fn submodule(&self) -> bool {
+        self.head.iter().any(|l| (l.starts_with("index ") || l.contains(" mode ")) && l.ends_with(" 160000"))
+    }
+
     /// The object git keeps the old side's text in. None for a new file.
     pub fn old_blob(&self) -> Option<&str> {
         let ids = self.head.iter().find_map(|l| l.strip_prefix("index "))?;
@@ -67,7 +72,8 @@ impl File {
         let parts: Vec<&str> = hunk.header.split(' ').collect();
         let place = hunk_header(&hunk.header, range_start(parts[1]).1, range_start(parts[2]).1, reverse, &mut 0);
         let mut p = String::new();
-        for l in self.head_for(reverse).iter().chain([&place]).chain(&hunk.raw[1..]) {
+        let part = self.hunks.len() > 1;
+        for l in self.head_for(reverse).iter().filter(|l| !(part && is_mode(l))).chain([&place]).chain(&hunk.raw[1..]) {
             p.push_str(l);
             p.push('\n');
         }
@@ -87,6 +93,11 @@ impl File {
         };
         vec![format!("diff --git {a} {b}"), format!("--- {a}"), plus.clone()]
     }
+}
+
+/// A line that changes the file's mode, which is no part of a single hunk.
+fn is_mode(l: &str) -> bool {
+    l.starts_with("old mode ") || l.starts_with("new mode ")
 }
 
 /// Changed lines picked in one file: (hunk, line indexes in the hunk).
@@ -175,10 +186,11 @@ impl File {
         let (new, gone) = (partial && reverse, partial && !reverse);
         let head = self.head_for(reverse);
         let head = head.iter().filter_map(|l| match l.as_str() {
+            l if partial && is_mode(l) => None,
             l if new && l.starts_with("new file mode") => None,
             l if gone && l.starts_with("deleted file mode") => None,
-            "--- /dev/null" if new => Some(format!("--- a/{}", self.path)),
-            "+++ /dev/null" if gone => Some(format!("+++ b/{}", self.path)),
+            "--- /dev/null" if new => Some(format!("--- {}", quote("a", &self.path))),
+            "+++ /dev/null" if gone => Some(format!("+++ {}", quote("b", &self.path))),
             l => Some(l.to_string()),
         });
         head.map(|l| l + "\n").collect::<String>() + &p
@@ -325,6 +337,15 @@ const READ: [&str; 6] = ["-c", "color.ui=false", "-c", "column.ui=never", "-c", 
 /// The arguments given to `kelp diff`. Its paths may be patterns.
 pub static TYPED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// `side`/`path` as a patch names it: quoted when a character in it needs that.
+fn quote(side: &str, path: &str) -> String {
+    if !path.contains(|c: char| c.is_ascii_control() || c == '"' || c == '\\') {
+        return format!("{side}/{path}");
+    }
+    let body: String = path.chars().map(|c| if c.is_ascii_control() { format!("\\{:03o}", c as u32) } else if c == '"' || c == '\\' { format!("\\{c}") } else { c.to_string() }).collect();
+    format!("\"{side}/{body}\"")
+}
+
 /// Undoes git's C-style quoting of a path: "a\tb" or "caf\303\251".
 fn unquote(s: &str) -> String {
     let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return s.to_string() };
@@ -397,6 +418,24 @@ pub fn run(args: &[&str]) -> Result<()> {
         bail!("{}", message(&out.stderr, args));
     }
     Ok(())
+}
+
+/// Unstages the file or folder `path`. A renamed file has two names in the
+/// index: with only the new one put back, the next commit would delete it.
+pub fn unstage(path: &str) -> Result<()> {
+    let top = std::env::current_dir()?;
+    let p = std::path::Path::new(path);
+    let p = p.strip_prefix(&top).unwrap_or(p);
+    let renames = git(&["diff", "--cached", "--name-status", "--no-relative", "--diff-filter=R", "-M", "-z"])?;
+    let mut parts = renames.split('\0');
+    let mut args = vec!["reset", "-q", "--", path];
+    while let (Some(_), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) {
+        if std::path::Path::new(new).starts_with(p) {
+            args.push(old);
+        }
+    }
+    // reset and not restore, which needs a first commit
+    run(&args)
 }
 
 /// Runs git and returns stdout. `git diff --no-index` exits 1 when files
@@ -539,10 +578,10 @@ fn untracked_from(path: &str, mode: &str, bytes: Vec<u8>) -> File {
         large: false,
         section: Section::Changes,
         head: vec![
-            format!("diff --git a/{path} b/{path}"),
+            format!("diff --git {} {}", quote("a", path), quote("b", path)),
             format!("new file mode {mode}"),
             "--- /dev/null".into(),
-            format!("+++ b/{path}"),
+            format!("+++ {}", quote("b", path)),
         ],
     };
     if f.binary || bytes.is_empty() {
@@ -641,7 +680,12 @@ pub fn parse(text: &str, section: Section) -> Vec<File> {
             // names with quotes, tabs or newlines stay quoted: "a/x\ty" "b/x\ty"
             let b = match rest.rsplit_once(" \"b/") {
                 Some((_, b)) if rest.ends_with('"') => unquote(&format!("\"{b}")),
-                _ => rest.rsplit_once(" b/").map_or(rest, |(_, b)| b).to_string(),
+                // "a/x b/x": both names are the same, or the lines after this one name the file
+                _ => {
+                    let half = rest.len() / 2;
+                    let same = rest.is_char_boundary(half) && rest.is_char_boundary(half + 1) && rest.get(2..half) == rest.get(half + 3..) && rest.get(half..half + 3) == Some(" b/");
+                    if same { rest[half + 3..].to_string() } else { rest.rsplit_once(" b/").map_or(rest, |(_, b)| b).to_string() }
+                }
             };
             (b, 'M')
         } else if let Some(rest) = raw.strip_prefix("diff --cc ") {
@@ -670,13 +714,19 @@ pub fn parse(text: &str, section: Section) -> Vec<File> {
         }
         if f.hunks.is_empty() && !raw.starts_with("@@") {
             f.head.push(raw.to_string());
+            // git ends a name that has a space with a tab here
+            let name = raw.strip_prefix("+++ ").or(raw.strip_prefix("--- ")).map(|n| unquote(n.trim_end_matches('\t')));
+            if let Some(n) = name.as_deref().and_then(|n| n.strip_prefix("a/").or(n.strip_prefix("b/"))) {
+                f.path = n.to_string();
+            }
         }
         if raw.starts_with("new file mode") {
             f.status = 'A';
         } else if raw.starts_with("deleted file mode") {
             f.status = 'D';
-        } else if raw.starts_with("rename to ") {
+        } else if let Some(to) = raw.strip_prefix("rename to ") {
             f.status = 'R';
+            f.path = unquote(to);
         } else if raw.starts_with("Binary files") {
             f.binary = true;
         } else if raw.starts_with("@@") {
@@ -746,7 +796,7 @@ pub fn state() -> RepoState {
     let mut dirs = dirs.lines();
     let mut st = RepoState { root: dirs.next().unwrap_or_default().into(), ..Default::default() };
     let gd = std::path::PathBuf::from(dirs.next().unwrap_or_default());
-    let out = git(&["--no-optional-locks", "status", "--porcelain=v2", "--branch"]).unwrap_or_default();
+    let out = git(&["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).unwrap_or_default();
     for l in out.lines() {
         if let Some(b) = l.strip_prefix("# branch.head ") {
             st.branch = if b == "(detached)" { git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default().trim().to_string() } else { b.into() };

@@ -784,7 +784,14 @@ pub fn create(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
 /// Renames `from`. A name with folders in it ("old/a.txt") moves it there.
 pub fn rename(from: &Path, name: &str) -> Result<PathBuf> {
     let to = from.with_file_name(name);
-    if to.exists() {
+    // on a disk that ignores case, readme.md is there under the name README.md too
+    let same = || {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        lower(from) == lower(&to) && from != to && id(from) == id(&to)
+    };
+    if to.exists() && !same() {
         bail!("{name} already exists");
     }
     if let Some(dir) = to.parent().filter(|d| !d.is_dir()) {

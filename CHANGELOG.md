@@ -26,6 +26,15 @@ Fixed:
   out: a large one, one in a nested repository, or, on `ctrl+z`, an ignored one.
 - Two agents starting together in a large repository could both lose their
   checkpoint.
+- `ctrl+z` could overwrite work: in another repository or worktree, after a
+  commit, during a merge, in a sparse checkout, or when the file had changed
+  since. It now merges the two changes, asks, or says why it cannot.
+- "Unstage all" ended a merge in progress, and unstaging a renamed file left
+  half of it staged.
+- Discarding a change to `plan b/notes.md` changed `notes.md`.
+- Unstaging works before the first commit, a hunk no longer takes a change of
+  the file's mode with it, and a branch made from `origin/main` can be pushed.
+- An ssh question, such as for a passphrase, no longer hangs the window.
 - What a reviewer added on GitHub after the agent's reply never reached it.
 - In opencode, kelp's reminder about a note counted as a prompt, so "Rewind"
   went back to after the agent's work.
