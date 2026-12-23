@@ -576,7 +576,7 @@ impl App {
                 let whole = matches!(a, Act::StageFile);
                 self.change_index("stage", |app| app.stage(whole))?
             }
-            Act::Undo => self.git_undo(confirmed)?,
+            Act::Undo => self.files_act(a, confirmed)?,
             Act::Mark => {
                 // v starts or ends a selection of lines
                 self.diff.anchor = if self.diff.anchor.is_some() { None } else { Some(self.diff.cursor) };
@@ -1296,7 +1296,7 @@ impl App {
         let path = file.path.as_str();
         match (file.section, h) {
             (Section::Commit, _) => bail!("Staging works in the working tree: alt+home"),
-            (Section::Conflicts, _) => git::run(&["add", "--", path])?,
+            (Section::Conflicts, _) => git::run(&["add", "-A", "--", path])?,
             (Section::Changes, _) if file.status == '?' => git::run(&["add", "--", path])?,
             (Section::Changes, Some(h)) => whole_hunks().and_then(|_| git::apply(&file.patch(h, false), &["--cached"]))?,
             (Section::Changes, None) => {

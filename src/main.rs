@@ -647,7 +647,7 @@ impl App {
             item("Cancel", "esc", Act::Nothing),
         ];
         let a = self.editor.as_ref().map_or(Rect::default(), |e| e.area);
-        self.picker = Some(Picker::menu(items, a.x + a.width / 2 - 15, a.y + 2).titled(format!(" Save changes to {name}? ")));
+        self.picker = Some(Picker::menu(items, a.x + (a.width / 2).saturating_sub(15), a.y + 2).titled(format!(" Save changes to {name}? ")));
     }
 
     /// Asks which text to keep when the file changed on disk under
@@ -1687,8 +1687,8 @@ impl App {
             's' => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-                let staged = !git::git(&["diff", "--cached", "--name-only", "--", &rel])?.trim().is_empty();
-                self.change_index("stage", |_| if staged { git::unstage(&rel) } else { git::run(&["add", "--", &rel]) })?;
+                let staged = git::is_staged(&rel)?;
+                self.change_index("stage", |_| if staged { git::unstage(&rel) } else { git::run(&["add", "-A", "--", &rel]) })?;
                 self.toast(format!("{} {rel}", if staged { "Unstaged" } else { "Staged" }), false);
             }
             '1' => return self.act(Act::Mode(View::Files)),

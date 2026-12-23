@@ -29,6 +29,8 @@ Fixed:
 - `ctrl+z` could overwrite work: in another repository or worktree, after a
   commit, during a merge, in a sparse checkout, or when the file had changed
   since. It now merges the two changes, asks, or says why it cannot.
+- `s` in Files or the editor dropped the resolution of a conflict, and a
+  conflict over a file that one side deleted was not shown.
 - "Unstage all" ended a merge in progress, and unstaging a renamed file left
   half of it staged.
 - Discarding a change to `plan b/notes.md` changed `notes.md`.

@@ -59,6 +59,11 @@ impl File {
         self.head.iter().any(|l| (l.starts_with("index ") || l.contains(" mode ")) && l.ends_with(" 160000"))
     }
 
+    /// A conflict over a file that one side deleted.
+    pub fn half_deleted(&self) -> bool {
+        self.head.first().is_some_and(|l| l.starts_with("* Unmerged path "))
+    }
+
     /// The object git keeps the old side's text in. None for a new file.
     pub fn old_blob(&self) -> Option<&str> {
         let ids = self.head.iter().find_map(|l| l.strip_prefix("index "))?;
@@ -420,6 +425,15 @@ pub fn run(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` has staged changes, so that s unstages it. One with a
+/// conflict is listed as changed too, but s marks it resolved.
+pub fn is_staged(path: &str) -> Result<bool> {
+    if !git(&["ls-files", "-u", "--", path])?.is_empty() {
+        return Ok(false);
+    }
+    Ok(!git(&["diff", "--cached", "--name-only", "--", path])?.trim().is_empty())
+}
+
 /// Unstages the file or folder `path`. A renamed file has two names in the
 /// index: with only the new one put back, the next commit would delete it.
 pub fn unstage(path: &str) -> Result<()> {
@@ -691,6 +705,9 @@ pub fn parse(text: &str, section: Section) -> Vec<File> {
         } else if let Some(rest) = raw.strip_prefix("diff --cc ") {
             // a file with merge conflicts; its combined diff is not shown
             (unquote(rest), 'U')
+        } else if let (Section::Changes, Some(rest)) = (section, raw.strip_prefix("* Unmerged path ")) {
+            // one side deleted it and the other changed it, so there is no diff
+            (rest.to_string(), 'U')
         } else {
             (String::new(), ' ')
         };

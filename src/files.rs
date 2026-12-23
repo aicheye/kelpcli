@@ -325,8 +325,7 @@ impl App {
             Act::StageFile => {
                 let Some(e) = sel else { return Ok(()) };
                 let p = e.path.to_string_lossy();
-                let staged = crate::git::git(&["diff", "--cached", "--name-only", "--", &p])?;
-                if staged.trim().is_empty() {
+                if !crate::git::is_staged(&p)? {
                     self.change_index("stage", |_| crate::git::run(&["add", "-A", "--", &p]))?;
                     self.toast(format!("Staged {}", e.name), false);
                 } else {
@@ -346,10 +345,12 @@ impl App {
                 }
             }
             Act::Undo => {
-                // the newest step, whether a file change or a stage
-                if self.undo_order.last() == Some(&true) {
-                    return self.git_undo(confirmed);
-                }
+                // the newest step, whether a file change or a stage; one in
+                // another repository waits until that is open again
+                let at = match self.next_undo()? {
+                    (_, Some(i)) => return self.git_undo(i, confirmed),
+                    (at, None) => at,
+                };
                 // a new file that has text in it by now is not thrown away without asking
                 if let (false, Some(Undo::Made(_, p))) = (confirmed, self.undo.last()) {
                     let typed = self.editor.as_ref().is_some_and(|e| e.path == *p && e.dirty());
@@ -361,7 +362,7 @@ impl App {
                         return Ok(());
                     }
                 }
-                self.undo_order.pop();
+                self.undo_order.remove(at);
                 let Some(u) = self.undo.pop() else { bail!("Nothing to undo") };
                 let made = matches!(u, Undo::Made(..));
                 let what = u.revert()?;

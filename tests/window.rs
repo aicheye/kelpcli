@@ -635,3 +635,90 @@ fn links_submodules_and_hidden_new_files() {
     }
     w.quit();
 }
+
+#[test]
+fn a_failed_undo_can_be_tried_again_and_the_newest_step_goes_first() {
+    let d = scratch("retry");
+    write(&d, "i.txt", "one\n");
+    write(&d, "j.txt", "a file to rename\n");
+    commit(&d);
+    write(&d, "i.txt", "two\n");
+    write(&d, "zdraft", "precious text\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("precious text");
+    let file = w.dir.join("repo/zdraft");
+    w.press("Gd");
+    w.see("Discard");
+    w.press("\r");
+    w.wait("discarded file", |_| !file.exists());
+    std::fs::create_dir(&file).unwrap();
+    w.press("\u{1a}");
+    w.see("directory");
+    std::fs::remove_dir(&file).unwrap();
+    w.press("\u{1a}");
+    w.wait("the draft", |_| std::fs::read_to_string(&file).is_ok_and(|t| t == "precious text\n"));
+    // git's lock stands for a git command that runs at the same time
+    w.see("precious text");
+    w.press("ga");
+    w.wait("staged file", |w| staged(w) == "M\ti.txt\n");
+    let lock = w.dir.join("repo/.git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    w.press("\u{1a}");
+    w.see("Another git command");
+    std::fs::remove_file(&lock).unwrap();
+    // a rename in Files is newer than the stage: it is undone first, from Changes too
+    w.press("1");
+    w.see("j.txt");
+    w.press("/j.txt\r");
+    std::thread::sleep(Duration::from_millis(300));
+    w.press("r");
+    w.see("Rename");
+    w.press("k\r");
+    let at = |w: &Window, f: &str| w.dir.join("repo").join(f).exists();
+    w.wait("renamed file", |w| !at(w, "j.txt"));
+    w.press("2");
+    w.see("Staged 1 file");
+    w.press("\u{1a}");
+    w.wait("name from before", |w| at(w, "j.txt"));
+    assert_eq!(staged(&w), "M\ti.txt\n");
+    w.press("\u{1a}");
+    w.wait("undone stage", |w| staged(w).is_empty());
+    w.quit();
+}
+
+#[test]
+fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
+    let d = scratch("sides");
+    write(&d, "a.txt", "one\n");
+    write(&d, "gone.txt", "one\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "-b", "other"]);
+    write(&d, "a.txt", "theirs\n");
+    write(&d, "gone.txt", "changed there\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "main"]);
+    write(&d, "a.txt", "ours\n");
+    git(&d, &["rm", "-q", "gone.txt"]);
+    commit(&d);
+    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    write(&d, "a.txt", "ours and theirs\n");
+    let mut w = Window::open(d, &[], &[]);
+    w.see("Merging, 2 conflicts");
+    w.press("2");
+    w.see("One side deleted this file");
+    // delete it, and say so
+    std::fs::remove_file(w.dir.join("repo/gone.txt")).unwrap();
+    w.press("gjs");
+    w.wait("resolved deletion", |w| !git(&w.dir, &["ls-files", "-u"]).contains("gone.txt"));
+    w.see("1 conflict");
+    w.see("No conflict markers are left");
+    w.press("gje");
+    w.see("ours and theirs");
+    w.press("\u{1b}");
+    w.see("READ");
+    w.press("s");
+    w.see("Staged a.txt");
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
+    assert!(git(&w.dir, &["ls-files", "-u"]).is_empty());
+    w.quit();
+}

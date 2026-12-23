@@ -167,15 +167,30 @@ impl App {
         self.git_undos.remove(i).1
     }
 
-    pub fn git_undo(&mut self, confirmed: bool) -> Result<()> {
+    /// The newest step that can be undone here: its place in `undo_order`, and
+    /// in `git_undos` when it is one of those.
+    pub fn next_undo(&self) -> Result<(usize, Option<usize>)> {
         // paths and ids mean something only in the repository of the step
         let here = self.in_git.then_some(&self.state.root);
-        let Some(i) = self.git_undos.iter().rposition(|(root, _)| Some(root) == here) else {
-            match self.git_undos.last() {
-                Some((root, _)) => bail!("Nothing to undo here. The last change was in {root}"),
-                None => bail!("Nothing to undo"),
+        let mut i = self.git_undos.len();
+        for (at, git) in self.undo_order.iter().enumerate().rev() {
+            if !git {
+                return Ok((at, None));
             }
-        };
+            i -= 1;
+            if Some(&self.git_undos[i].0) == here {
+                return Ok((at, Some(i)));
+            }
+        }
+        match self.git_undos.last() {
+            Some((root, _)) => bail!("Nothing to undo here. The last change was in {root}"),
+            None => bail!("Nothing to undo"),
+        }
+    }
+
+    /// Undoes step `i` of `git_undos`. A step that fails stays, so that what
+    /// was in the way can be removed and ctrl+z pressed again.
+    pub fn git_undo(&mut self, i: usize, confirmed: bool) -> Result<()> {
         if let (false, GitUndo::File { path, before, after, what }) = (confirmed, &self.git_undos[i].1) {
             let now = Kept::read(path);
             if now != *after && !matches!((&now, after, before), (Some(Kept::File(n, _)), Some(Kept::File(a, _)), Some(Kept::File(b, _))) if merge(n, a, b).is_some()) {
@@ -184,50 +199,56 @@ impl App {
                 return Ok(());
             }
         }
-        let what = match self.take_git_undo(i) {
+        // this one can never be undone: it goes, and ctrl+z reaches the step before it
+        if let GitUndo::Index(old) = &self.git_undos[i].1 {
+            let why = if old.head != head() {
+                format!("The {} is part of a commit or of another branch by now, so ctrl+z cannot undo it", old.what)
+            } else if old.after != staged()? {
+                format!("Something else was staged or unstaged after the {}, so ctrl+z cannot undo it", old.what)
+            } else {
+                String::new()
+            };
+            if !why.is_empty() {
+                self.take_git_undo(i);
+                bail!("{why}");
+            }
+        }
+        let what = match &self.git_undos[i].1 {
             GitUndo::Index(old) => {
-                let Index { what, .. } = &old;
-                if old.head != head() {
-                    bail!("The {what} is part of a commit or of another branch by now, so ctrl+z cannot undo it");
-                }
-                if old.after != staged()? {
-                    bail!("Something else was staged or unstaged after the {what}, so ctrl+z cannot undo it");
-                }
                 write_index(old.bytes.as_deref(), old.time)?;
-                old.what
+                old.what.clone()
             }
             GitUndo::File { path, before, after, what } => {
-                let now = Kept::read(&path);
-                let merged = match (&now, &after, &before) {
-                    (Some(Kept::File(n, mode)), Some(Kept::File(a, was)), Some(Kept::File(b, to))) if now != after => merge(n, a, b).map(|t| Kept::File(t, if mode == was { to.clone() } else { mode.clone() })),
+                let now = Kept::read(path);
+                let merged = match (&now, after, before) {
+                    (Some(Kept::File(n, mode)), Some(Kept::File(a, was)), Some(Kept::File(b, to))) if now != *after => merge(n, a, b).map(|t| Kept::File(t, if mode == was { to.clone() } else { mode.clone() })),
                     _ => None,
                 };
-                Kept::put_back(&path, merged.or(before))?;
-                what
+                Kept::put_back(path, merged.or(before.clone()))?;
+                what.clone()
             }
             GitUndo::Notes(notes) => {
-                self.store.restore(notes)?;
+                self.store.restore(notes.clone())?;
                 self.diff.set_notes(self.store.notes.clone());
                 "deleting the note".into()
             }
             GitUndo::Stash(hash, name) => {
-                git::run(&["stash", "store", "-m", &name, &hash])?;
+                git::run(&["stash", "store", "-m", name, hash])?;
                 "dropping the stash".into()
             }
             GitUndo::Checkpoint(c) => {
-                let error = match crate::checkpoints::restore(Path::new("."), &c) {
+                let error = match crate::checkpoints::restore(Path::new("."), c) {
                     Ok(r) => r.error,
                     Err(e) => Some(format!("{e:#}")),
                 };
                 self.browse.load();
                 if let Some(e) = error {
-                    // it can be tried again
-                    self.push_git_undo(GitUndo::Checkpoint(c));
                     bail!("Not all files are back: {e}. ctrl+z tries again");
                 }
                 "the restore: your files are back".into()
             }
         };
+        self.take_git_undo(i);
         self.toast(format!("Undid {what}"), false);
         Ok(())
     }
