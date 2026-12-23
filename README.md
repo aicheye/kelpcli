@@ -220,6 +220,10 @@ every agent.
   pull request 12. Running it again adds only new threads. It needs the
   `gh` command. In kelp it is the first row of the list `?` then "Notes" opens.
 
+Codex runs an agent's commands in a sandbox that cannot write to `.git`. A
+reply from there waits in `kelp-<your user id>` in the temporary folder, and
+the stop hook or an open window moves it to the notes.
+
 In Claude Code, `/ide` with kelp picked also shares the selection directly.
 
 ## Files

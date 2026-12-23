@@ -112,6 +112,7 @@ impl Store {
         let root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
         let mut s = Store { path, notes: vec![], mtime: None, root };
         s.reload()?;
+        s.collect();
         let _ = s.follow_lines();
         Ok(s)
     }
@@ -159,11 +160,40 @@ impl Store {
 
     /// Reloads when another process wrote the file. Returns whether it did.
     pub fn refresh(&mut self) -> Result<bool> {
-        if mtime(&self.path) == self.mtime {
-            return Ok(false);
+        let changed = mtime(&self.path) != self.mtime;
+        if changed {
+            self.reload()?;
         }
-        self.reload()?;
-        Ok(true)
+        Ok(changed)
+    }
+
+    /// Moves replies that wait outside the git dir into the notes; see
+    /// outbox.rs. Returns whether there were any.
+    pub fn collect(&mut self) -> bool {
+        if self.path.as_os_str().is_empty() || crate::outbox::waiting(&self.path).is_empty() {
+            return false;
+        }
+        let _lock = self.lock();
+        if self.reload().is_err() {
+            return false;
+        }
+        // read again: another kelp may have moved them while this one waited for the lock
+        let waiting = crate::outbox::waiting(&self.path);
+        for (_, n) in &waiting {
+            // the note it answers may be gone by now
+            if n.parent.as_ref().is_none_or(|p| self.notes.iter().any(|x| x.id == *p)) {
+                let id = self.next_id();
+                self.notes.push(Note { id, ..n.clone() });
+            }
+        }
+        self.mark_stale();
+        // in the sandbox they show too, but stay where they are
+        if !waiting.is_empty() && self.save().is_ok() {
+            for (f, _) in &waiting {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        !waiting.is_empty()
     }
 
     /// Held while the notes are read, changed and written: an agent's reply that
@@ -224,14 +254,18 @@ impl Store {
     pub fn add(&mut self, mut note: Note) -> Result<String> {
         let _lock = self.lock();
         self.reload()?;
+        note.stale = false;
         if note.side == "new" && note.anchor.is_empty()
             && let Some(text) = read(&self.root.join(&note.file)) {
                 note.anchor = around(&text.lines().collect::<Vec<_>>(), note.line);
             }
         note.id = self.next_id();
         let id = note.id.clone();
-        self.notes.push(note);
-        self.save()?;
+        self.notes.push(note.clone());
+        match self.save() {
+            Err(e) if !note.is_user() && crate::outbox::is_denied(&e) && crate::outbox::leave(&self.path, &note) => {}
+            res => res?,
+        }
         Ok(id)
     }
 

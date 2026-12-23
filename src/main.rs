@@ -14,6 +14,7 @@ mod ide;
 mod git;
 mod jobs;
 mod notes;
+mod outbox;
 mod picker;
 mod pr;
 mod preview;
@@ -668,7 +669,7 @@ impl App {
     /// Runs twice a second when idle: agent notes, finished jobs, and a
     /// reload when files changed.
     fn tick(&mut self) -> Result<()> {
-        if self.store.refresh()? {
+        if self.store.refresh()? | self.store.collect() {
             self.diff.set_notes(self.store.notes.clone());
         }
         if let Some((job, done)) = &self.job

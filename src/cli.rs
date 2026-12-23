@@ -225,7 +225,8 @@ fn notes_hook(mode: &str, v: &serde_json::Value, gd: &Path, cwd: &str, sid: &str
     let mark = |n: &Note| format!("{}:{}", n.id, hash(n.body.as_bytes()));
     let exe = shell_word(&crate::setup::own_path()?);
     let author = agent.map_or(String::new(), |a| format!(" --author {}", shell_word(a)));
-    let reply = format!("{exe} note reply --repo {}{author} <id> '<one sentence>'", shell_word(&root));
+    // no <id>: Codex passes the text on as XML, where that becomes &lt;id&gt;
+    let reply = format!("{exe} note reply --repo {}{author} ID 'ONE SENTENCE'", shell_word(&root));
     let describe = |n: &Note| {
         let mut s = format!("- {}  id={}", n.place(), n.id);
         // the line as it read when the note was added, so the agent need not open the file

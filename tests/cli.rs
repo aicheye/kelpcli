@@ -115,9 +115,11 @@ fn a_note_reaches_the_agent_once_and_its_reply_ends_it() {
     // the stop is held once
     let held: Value = serde_json::from_str(&h.hook("stop", "s1")).unwrap();
     assert_eq!(held["decision"], "block");
+    // Codex escapes these characters on the way to the model
+    assert!(!held["reason"].as_str().unwrap().contains(['<', '>']));
     assert_eq!(h.hook("stop", "s1"), "");
     // the command it was given works as written, in a folder with a space, under the agent's name
-    let line = told.lines().find(|l| l.contains("note reply")).unwrap().trim().replace("<id>", &id).replace("<one sentence>", "done");
+    let line = told.lines().find(|l| l.contains("note reply")).unwrap().trim().replace("ID", &id).replace("ONE SENTENCE", "done");
     let o = h.command("sh").args(["-c", &line]).output().unwrap();
     assert!(o.status.success(), "{line}: {}", text(&o.stderr));
     assert!(h.ok(&["note", "list"]).contains("codex (reply to n1): done"));
@@ -279,6 +281,35 @@ fn setup_finds_agents_keeps_their_settings_and_can_be_undone() {
     assert!(!o.status.success() && text(&o.stderr).contains("not valid JSON"));
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{ // mine\n}");
     assert!(text(&o.stdout).contains("plugin written"));
+}
+
+/// Codex's sandbox lets an agent write to /tmp and not to .git.
+#[test]
+fn a_reply_from_a_sandbox_reaches_the_notes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Home::new("sandbox");
+    let tmp = h.dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    h.env.push(("TMPDIR", tmp.display().to_string()));
+    let id = h.ok(&["note", "add", "a.txt:1", "--author", "user", "why?"]);
+    let id = id.trim();
+    let kelp = h.repo().join(".git/kelp");
+    let mode = |m| std::fs::set_permissions(&kelp, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    if std::fs::write(kelp.join("probe"), "").is_ok() {
+        // root may write anyway
+        mode(0o700);
+        let _ = std::fs::remove_file(kelp.join("probe"));
+        return;
+    }
+    h.ok(&["note", "reply", "--author", "codex", id, "first"]);
+    h.ok(&["note", "reply", "--author", "codex", id, "second"]);
+    // a note that claims to be the user's is refused
+    h.fails(&["note", "reply", "--author", "user", id, "forged"]);
+    mode(0o700);
+    let list = h.ok(&["note", "list"]);
+    assert!(list.contains("n2 a.txt:1 codex (reply to n1): first") && list.contains("n3 a.txt:1 codex (reply to n1): second") && !list.contains("forged"), "{list}");
+    assert_eq!(h.ok(&["note", "list"]), list);
 }
 
 #[test]
