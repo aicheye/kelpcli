@@ -925,7 +925,7 @@ impl App {
             }
             InputKind::Note { anchor: Some((file, side, line)), .. } => {
                 let author = "user".into();
-                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false, source: None };
+                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false, source: None, heard: 0 };
                 self.store.add(n)?;
             }
             InputKind::NewBranch { from } => {
@@ -1997,8 +1997,9 @@ Usage:
                         (t3code uses the Claude Code and Codex ones)
   kelp setup --remove [agent...]  take them out again
   kelp hook prompt|stop [--agent <name>]  agent hooks: a checkpoint per prompt, and new notes
-  kelp pr [number]      add the open review threads of a GitHub pull request as
-                        notes (default: the pull request of this branch; needs gh)
+  kelp pr [number] [--all]  add the open review threads of a GitHub pull request as
+                        notes (default: the pull request of this branch; needs gh).
+                        only comments by people of the repository, or --all
   kelp --help | --version
 
 Keys (press ? in kelp for all of them):

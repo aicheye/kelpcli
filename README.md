@@ -217,7 +217,10 @@ every agent.
 - **Review comments.** `kelp pr` adds the review threads of this branch's
   pull request on GitHub that are not resolved as notes, one note per
   thread, so the next prompt hands them to the agent. `kelp pr 12` reads
-  pull request 12. Running it again adds only new threads. It needs the
+  pull request 12. Running it again adds only new threads. Only comments by
+  you and by the owner, members and collaborators of the repository are
+  added, because an agent acts on them: `--all` adds everyone's, and the
+  setting `pr.trusted` names others, such as a review bot. It needs the
   `gh` command. In kelp it is the first row of the list `?` then "Notes" opens.
 
 Codex runs an agent's commands in a sandbox that cannot write to `.git`. A

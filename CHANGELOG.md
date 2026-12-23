@@ -15,10 +15,14 @@ The first release.
   repositories with SHA-256 ids, with a `$CLAUDE_CONFIG_DIR`, and publishes to
   the remote there is when none is called origin.
 
+- `kelp pr` adds only comments by you and by people of the repository, because
+  an agent acts on them. `--all` adds the rest, and `pr.trusted` names others.
+
 Fixed:
 
 - A crash or a full disk while the editor saves no longer cuts the file short.
 - An agent in Codex's sandbox could not reply to a note.
+- What a reviewer added on GitHub after the agent's reply never reached it.
 - `kelp setup` wrote over a settings file it could not read.
 - Notes and replies written at the same moment by two processes could be lost.
 - Notes were sent again with every prompt in a folder with a space in its path,
