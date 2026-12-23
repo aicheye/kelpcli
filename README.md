@@ -237,6 +237,7 @@ folder):
 - `kelp/notes.json`: notes
 - `kelp/selection.json`: the current selection, removed when cleared
 - `kelp/checkpoint-index`: the index used to build checkpoints
+- `kelp/originals/`: the files that the last 10 restores replaced, for undo
 - `kelp/agents.json`: which agent sessions are working
 
 Pane sizes, the list of opened folders and what each agent session has seen
@@ -247,6 +248,9 @@ are in `~/.local/state/kelp` (or `$XDG_STATE_HOME/kelp`).
 - On macOS, `ctrl+z` cannot bring a file back from the trash: use Put Back in
   Finder.
 - An untracked file over 20 MB is listed without its text.
+- An agent gives its hook 30 seconds. With about 1 GB of new untracked files
+  the first checkpoint can take longer and is then not saved; ignore such
+  files or lower `checkpoints.max_file_mb`.
 - `kelp pr` reads the first 100 review threads of a pull request.
 
 ## Development

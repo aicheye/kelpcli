@@ -163,16 +163,25 @@ pub fn write_private(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 /// Waits until no other kelp holds the lock file `path`, and holds it until
 /// the result is dropped. After 2 seconds, or on a disk without locks, goes on without.
 pub fn lock(path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-    for _ in 0..200 {
+    lock_for(path, 2).ok().flatten()
+}
+
+/// The same for `secs` seconds, and an error when another kelp still holds it then.
+pub fn lock_for(path: &Path, secs: u64) -> Result<Option<std::fs::File>> {
+    let open = || {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    };
+    let Some(f) = open() else { return Ok(None) };
+    let start = std::time::Instant::now();
+    loop {
         match f.try_lock() {
-            Ok(()) => return Some(f),
+            Ok(()) => return Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() >= secs => return Err(std::io::Error::new(ErrorKind::TimedOut, "another kelp is still busy with it")),
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    None
 }
 
 /// A short name for `bytes` that is the same in every version of kelp (FNV-1a).

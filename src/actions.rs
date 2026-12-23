@@ -1065,10 +1065,15 @@ impl App {
                 if !confirmed {
                     return ask(self, format!("Restore files to before \"{}\"? Current files are saved first", checkpoint_name(c)), a.clone());
                 }
-                let saved = crate::checkpoints::restore(std::path::Path::new("."), c)?;
+                let crate::checkpoints::Restored { saved, left, error } = crate::checkpoints::restore(std::path::Path::new("."), c)?;
                 self.push_git_undo(GitUndo::Checkpoint(saved));
                 self.browse.load();
-                self.toast("Restored the files. ctrl+z brings them back", false);
+                if let Some(e) = error {
+                    bail!("Only a part was restored: {}. ctrl+z brings your files back", e.trim_end_matches('.'));
+                }
+                // too large, or in another repository
+                let but = if left == 0 { String::new() } else { format!(" {} not touched: checkpoints leave them out, so ctrl+z could not bring them back", crate::plural(left, "file")) };
+                self.toast(format!("Restored the files. ctrl+z brings them back.{but}").trim_end_matches('.').to_string(), false);
             }
             Act::Back => {
                 // in a file's history, back goes one level at a time: from a comparison

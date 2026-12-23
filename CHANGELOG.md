@@ -22,6 +22,10 @@ Fixed:
 
 - A crash or a full disk while the editor saves no longer cuts the file short.
 - An agent in Codex's sandbox could not reply to a note.
+- Restoring a checkpoint could delete or overwrite files that checkpoints leave
+  out: a large one, one in a nested repository, or, on `ctrl+z`, an ignored one.
+- Two agents starting together in a large repository could both lose their
+  checkpoint.
 - `ctrl+z` could overwrite work: in another repository or worktree, after a
   commit, during a merge, in a sparse checkout, or when the file had changed
   since. It now merges the two changes, asks, or says why it cannot.
