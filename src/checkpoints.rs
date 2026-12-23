@@ -12,7 +12,7 @@ pub const REF: &str = "refs/worktree/kelp/checkpoints";
 /// a new machine may not have set; they stay here, so kelp's own will do.
 fn command(dir: &Path) -> std::process::Command {
     let mut c = crate::git::cmd();
-    c.arg("-C").arg(dir).args(["-c", "core.quotePath=false", "-c", "log.showSignature=false"]);
+    c.arg("-C").arg(dir).args(["-c", "core.quotePath=false", "-c", "log.showSignature=false", "-c", "core.safecrlf=false"]);
     for who in ["AUTHOR", "COMMITTER"] {
         c.env(format!("GIT_{who}_NAME"), "kelp").env(format!("GIT_{who}_EMAIL"), "kelp@localhost");
     }
@@ -81,7 +81,12 @@ fn build_tree(dir: &Path) -> Result<String> {
     }
     let top = PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
     let untracked = git(&top, None, &["ls-files", "-o", "--exclude-standard", "-z"])?;
-    let mut args: Vec<String> = ["add", "-A", "--", ":/"].map(String::from).to_vec();
+    let mut args: Vec<String> = ["add", "-A"].map(String::from).to_vec();
+    // git add refuses a new file outside the folders of a sparse checkout; older gits do not know this option
+    if git(dir, None, &["config", "--type=bool", "core.sparseCheckout"]).is_ok_and(|v| v == "true") {
+        args.push("--sparse".into());
+    }
+    args.extend(["--", ":/"].map(String::from));
     let max = crate::config::get().checkpoints.max_file_mb.saturating_mul(1 << 20);
     let mut left_out = vec!["rm".to_string(), "--cached".into(), "-r".into(), "-f".into(), "-q".into(), "--ignore-unmatch".into(), "--".into()];
     for f in untracked.split('\0').filter(|f| !f.is_empty()) {
@@ -182,45 +187,148 @@ pub fn list(dir: &Path) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// What a restore did.
+pub struct Restored {
+    /// the checkpoint of the files as they were before it
+    pub saved: String,
+    /// how many files that the checkpoint has were left alone
+    pub left: usize,
+    /// what went wrong, when only a part was restored
+    pub error: Option<String>,
+}
+
 /// Makes the files in `dir` match checkpoint `c`, after saving the files
 /// as they are now as another checkpoint, so the restore can be undone.
 /// The index and the branch stay as they are. A file that this other
-/// checkpoint leaves out could not come back, so it is not touched. Returns
-/// the other checkpoint, and how many files that `c` has were left alone.
-pub fn restore(dir: &Path, c: &str) -> Result<(String, usize)> {
+/// checkpoint leaves out could not come back, so it is not touched. An
+/// error means that no file has changed.
+pub fn restore(dir: &Path, c: &str) -> Result<Restored> {
     let lock = hold(dir)?;
     let top = &PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
     let saved = create_with(top, "Your files before the last restore", &lock)?;
     // names stay bytes here: one that is not UTF-8 must reach git as it is
-    let in_saved = with_names(top, None, &["ls-tree", "-r", "-z", "--name-only", &saved], &[])?;
-    let in_saved: Names = in_saved.split(|b| *b == 0).collect();
-    let want = with_names(top, None, &["ls-tree", "-r", "-z", "--name-only", c], &[])?;
-    let want: Names = want.split(|b| *b == 0).collect();
+    let in_saved = with_names(top, None, &["ls-tree", "-r", "-z", &saved], &[])?;
+    let (in_saved, _) = tree_names(&in_saved);
+    let want = with_names(top, None, &["ls-tree", "-r", "-z", c], &[])?;
+    let (want, want_modules) = tree_names(&want);
     // before any file changes: a failure here leaves them all as they are
-    let tmp = PathBuf::from(git(top, None, &["rev-parse", "--absolute-git-dir"])?).join("kelp/checkpoint-index");
+    let kelp = PathBuf::from(git(top, None, &["rev-parse", "--absolute-git-dir"])?).join("kelp");
+    let tmp = kelp.join("checkpoint-index");
     git(top, Some(&tmp), &["read-tree", "-m", c])?;
     let changed = with_names(top, None, &["diff-tree", "-r", "-z", "--no-renames", "--name-only", &saved, c], &[])?;
     let changed: Vec<&[u8]> = changed.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+    let originals = kelp.join("originals");
+    drop_old_originals(&originals);
+    let mut error: Option<String> = None;
+    let mut left = 0;
     // the ignore rules first: without them a file they ignore looks like a
     // new one, which would be removed, for example after a restore to before
     // the .gitignore and its undo
     let (rules, rest): (Vec<&[u8]>, Vec<&[u8]>) = changed.into_iter().partition(|f| f.rsplit(|b| *b == b'/').next() == Some(b".gitignore"));
-    let mut left = 0;
     for files in [rules, rest] {
-        let (write, remove): (Vec<&[u8]>, Vec<&[u8]>) = files.into_iter().partition(|f| want.contains(*f));
-        let ignored = if remove.is_empty() { vec![] } else { with_names(top, None, &["check-ignore", "-z", "--stdin"], &remove)? };
-        let ignored: Names = ignored.split(|b| *b == 0).collect();
+        let wanted = |f: &[u8]| want.contains(f) || want_modules.contains(f);
+        let (write, remove): (Vec<&[u8]>, Vec<&[u8]>) = files.into_iter().partition(|f| wanted(f));
+        let ignored = match ignored(top, &remove) {
+            Ok(i) => i,
+            Err(e) => {
+                error.get_or_insert(e.to_string());
+                break;
+            }
+        };
         for f in remove.iter().filter(|f| !ignored.contains(**f)) {
-            let _ = std::fs::remove_file(at(top, f));
+            let path = at(top, f);
+            keep_original(&originals.join(&saved), top, f);
+            if let Err(e) = std::fs::remove_file(&path)
+                && path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                    error.get_or_insert(format!("{}: {e}", String::from_utf8_lossy(f)));
+                }
         }
+        // a submodule that is there keeps its files: a checkpoint has only its commit
+        let write: Vec<&[u8]> = write.into_iter().filter(|f| !(want_modules.contains(f) && at(top, f).is_dir())).collect();
         let (write, keep): (Vec<&[u8]>, Vec<&[u8]>) = write.into_iter().partition(|f| may_write(top, f, &in_saved));
         left += keep.len();
+        if write.is_empty() {
+            continue;
+        }
+        let modes: Vec<Option<u32>> = write.iter().map(|f| keep_original(&originals.join(&saved), top, f)).collect();
         // through the copied index, not the real one
-        if !write.is_empty() {
-            with_names(top, Some(&tmp), &["checkout-index", "-f", "-z", "--stdin"], &write)?;
+        if let Err(e) = with_names(top, Some(&tmp), &["checkout-index", "-f", "-z", "--stdin"], &write) {
+            error.get_or_insert(e.to_string());
+        }
+        for (f, mode) in write.iter().zip(modes) {
+            if let Err(e) = put_original(&originals.join(c), top, f, mode) {
+                error.get_or_insert(format!("{}: {e}", String::from_utf8_lossy(f)));
+            }
         }
     }
-    Ok((saved, left))
+    Ok(Restored { saved, left, error })
+}
+
+/// The names in the output of `git ls-tree -r -z`: files, and submodules.
+fn tree_names(out: &[u8]) -> (Names<'_>, Names<'_>) {
+    let named = |module: bool| {
+        out.split(|b| *b == 0)
+            .filter(|l| l.starts_with(b"160000 ") == module)
+            .filter_map(|l| l.iter().position(|b| *b == b'\t').map(|i| &l[i + 1..]))
+            .collect()
+    };
+    (named(false), named(true))
+}
+
+/// Those of `names` that the ignore rules leave out.
+fn ignored(top: &Path, names: &[&[u8]]) -> Result<std::collections::HashSet<Vec<u8>>> {
+    if names.is_empty() {
+        return Ok(Default::default());
+    }
+    // git takes a name that starts with a colon for a pattern, but not after ./
+    let dotted: Vec<Vec<u8>> = names.iter().map(|n| [b"./", *n].concat()).collect();
+    let dotted: Vec<&[u8]> = dotted.iter().map(Vec::as_slice).collect();
+    let out = with_names(top, None, &["check-ignore", "-z", "--stdin"], &dotted)?;
+    Ok(out.split(|b| *b == 0).filter_map(|n| n.strip_prefix(b"./")).map(<[u8]>::to_vec).collect())
+}
+
+/// Keeps file `f` itself in `dir` before a restore replaces it, and returns
+/// its mode. The checkpoint has it as git stores it, which can be without what
+/// a filter takes out, with other line endings, and without most of its mode.
+fn keep_original(dir: &Path, top: &Path, f: &[u8]) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let from = at(top, f);
+    let m = std::fs::symlink_metadata(&from).ok().filter(|m| m.is_file())?;
+    let to = at(dir, f);
+    if std::fs::create_dir_all(to.parent()?).is_ok() {
+        // git and remove_file unlink the file, so a second link to it costs nothing and stays as it is
+        let _ = std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(|_| ()));
+    }
+    Some(m.permissions().mode() & 0o777)
+}
+
+/// Puts the file that `keep_original` kept back over the one git wrote. When
+/// there is none, the file git wrote gets back who could read it, from `mode`.
+fn put_original(dir: &Path, top: &Path, f: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (from, to) = (at(dir, f), at(top, f));
+    let Ok(now) = std::fs::symlink_metadata(&to) else { return Ok(()) };
+    if !now.is_file() {
+        return Ok(());
+    }
+    if from.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        // beside it first: a full disk then leaves the file git wrote
+        let tmp = to.with_file_name(format!(".kelp-{}.tmp", std::process::id()));
+        return std::fs::copy(&from, &tmp).and_then(|_| std::fs::rename(&tmp, &to)).inspect_err(|_| drop(std::fs::remove_file(&tmp)));
+    }
+    let Some(mode) = mode else { return Ok(()) };
+    let runs = now.permissions().mode() & 0o100 != 0;
+    let mode = if runs { mode | (mode & 0o444) >> 2 } else { mode & !0o111 };
+    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode))
+}
+
+/// Keeps the originals of the newest restores only.
+fn drop_old_originals(dir: &Path) {
+    let mut all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    all.sort();
+    for (_, p) in all.iter().rev().skip(9) {
+        let _ = std::fs::remove_dir_all(p);
+    }
 }
 
 type Names<'a> = std::collections::HashSet<&'a [u8]>;
@@ -269,7 +377,7 @@ fn may_write(top: &Path, f: &[u8], saved: &Names) -> bool {
     }
     match std::fs::symlink_metadata(at(top, f)) {
         // git would remove a folder in the way with all that is in it, so only an empty one goes
-        Ok(m) if m.is_dir() => saved.contains(f) || remove_empty(&at(top, f)),
+        Ok(m) if m.is_dir() => remove_empty(&at(top, f)),
         Ok(_) => saved.contains(f),
         Err(_) => true,
     }
@@ -400,13 +508,13 @@ mod tests {
         };
         // the env file is known from before, so it is saved though it is ignored now
         write("env", "new secret");
-        let (saved, left) = super::restore(&d, &early).unwrap();
+        let (saved, left) = super::restore(&d, &early).map(|r| (r.saved, r.left)).unwrap();
         kept("restore");
         assert_eq!((read("a.txt").as_str(), read("env").as_str(), left), ("one", "old secret", 3));
         super::restore(&d, &saved).unwrap();
         kept("undo");
         assert_eq!((read("a.txt"), read("env")), ("two".into(), "new secret".into()));
-        let (saved, _) = super::restore(&d, &empty).unwrap();
+        let saved = super::restore(&d, &empty).unwrap().saved;
         kept("restore to before they were there");
         assert!(!d.join("env").exists());
         super::restore(&d, &saved).unwrap();
@@ -420,7 +528,7 @@ mod tests {
             std::fs::write(&odd, "1").unwrap();
             let c = super::create(&d, "odd name").unwrap();
             std::fs::write(&odd, "2").unwrap();
-            let (saved, _) = super::restore(&d, &c).unwrap();
+            let saved = super::restore(&d, &c).unwrap().saved;
             assert_eq!(std::fs::read(&odd).unwrap(), b"1");
             super::restore(&d, &empty).unwrap();
             assert!(!odd.exists());
@@ -432,6 +540,75 @@ mod tests {
         write("a.txt", "three");
         super::restore(&d, &saved).unwrap();
         assert_eq!(std::fs::metadata(d.join("env")).unwrap().modified().unwrap(), time);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Undo brings back the files themselves, not what git makes of them.
+    #[test]
+    fn the_undo_of_a_restore_is_exact() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("kelp-cp-exact-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d = base.join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        for (k, v) in [("core.autocrlf", "input"), ("core.safecrlf", "true"), ("filter.strip.clean", "grep -v output"), ("user.name", "t"), ("user.email", "t@t")] {
+            sh(&d, &["config", k, v]);
+        }
+        let write = |f: &str, t: &str| std::fs::write(d.join(f), t).unwrap();
+        let read = |f: &str| std::fs::read_to_string(d.join(f)).unwrap_or_default();
+        let mode = |f: &str| std::fs::metadata(d.join(f)).unwrap().permissions().mode() & 0o777;
+        write(".gitattributes", "*.nb filter=strip\n");
+        write("a.nb", "one\n");
+        write("crlf", "one\r\n");
+        write("env", "one\n");
+        write("sub", "a file\n");
+        let c = super::create(&d, "first").unwrap();
+        write("a.nb", "two\noutput PRECIOUS\n");
+        write("crlf", "two\r\n");
+        write("env", "two\n");
+        std::fs::set_permissions(d.join("env"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        write("new", "x\n");
+        std::fs::set_permissions(d.join("new"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        // a name that git could take for a pattern
+        write(":!y", "odd\n");
+        // a submodule with work in it where a file was
+        std::fs::remove_file(d.join("sub")).unwrap();
+        std::fs::create_dir(base.join("lib")).unwrap();
+        sh(&base.join("lib"), &["init", "-q"]);
+        sh(&base.join("lib"), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "i"]);
+        sh(&d, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../lib", "sub"]);
+        write("sub/uncommitted", "work\n");
+        let r = super::restore(&d, &c).unwrap();
+        assert_eq!((r.left, r.error), (1, None));
+        assert_eq!((read("a.nb").as_str(), read("env").as_str(), mode("env"), read("sub/uncommitted").as_str()), ("one\n", "one\n", 0o600, "work\n"));
+        assert!(!d.join("new").exists() && !d.join(":!y").exists());
+        let r = super::restore(&d, &r.saved).unwrap();
+        assert_eq!((r.left, r.error), (0, None));
+        assert_eq!((read("a.nb").as_str(), read("crlf").as_str(), read("env").as_str(), read(":!y").as_str()), ("two\noutput PRECIOUS\n", "two\r\n", "two\n", "odd\n"));
+        assert_eq!((mode("env"), mode("new"), read("sub/uncommitted").as_str()), (0o600, 0o640, "work\n"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_sparse_checkout_gets_checkpoints() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("kelp-cp-sparse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["in", "out"] {
+            std::fs::create_dir_all(d.join(f)).unwrap();
+            std::fs::write(d.join(f).join("a"), "one\n").unwrap();
+        }
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["add", "-A"]);
+        sh(&d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-gpg-sign", "-m", "i"]);
+        sh(&d, &["sparse-checkout", "set", "in"]);
+        assert!(!d.join("out/a").exists());
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("out/new"), "new\n").unwrap();
+        let c = super::create(&d, "first").unwrap();
+        let names = super::git(&d, None, &["ls-tree", "-r", "--name-only", &c]).unwrap();
+        assert_eq!(names, "in/a\nout/a\nout/new");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

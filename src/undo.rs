@@ -215,8 +215,16 @@ impl App {
                 "dropping the stash".into()
             }
             GitUndo::Checkpoint(c) => {
-                crate::checkpoints::restore(Path::new("."), &c)?;
+                let error = match crate::checkpoints::restore(Path::new("."), &c) {
+                    Ok(r) => r.error,
+                    Err(e) => Some(format!("{e:#}")),
+                };
                 self.browse.load();
+                if let Some(e) = error {
+                    // it can be tried again
+                    self.push_git_undo(GitUndo::Checkpoint(c));
+                    bail!("Not all files are back: {e}. ctrl+z tries again");
+                }
                 "the restore: your files are back".into()
             }
         };

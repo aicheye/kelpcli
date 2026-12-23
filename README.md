@@ -242,6 +242,7 @@ folder):
 - `kelp/notes.json`: notes
 - `kelp/selection.json`: the current selection, removed when cleared
 - `kelp/checkpoint-index`: the index used to build checkpoints
+- `kelp/originals/`: the files that the last 10 restores replaced, for undo
 - `kelp/agents.json`: which agent sessions are working
 
 Pane sizes, the list of opened folders and what each agent session has seen
