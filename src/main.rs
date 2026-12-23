@@ -2011,7 +2011,7 @@ Usage:
   kelp pr [number] [--all]  add the open review threads of a GitHub pull request as
                         notes (default: the pull request of this branch; needs gh).
                         only comments by people of the repository, or --all
-  kelp --help | --version
+  kelp --help | --version | --licenses
 
 Keys (press ? in kelp for all of them):
   lowercase letters act on what is under the cursor:
