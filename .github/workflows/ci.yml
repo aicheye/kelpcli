@@ -1,6 +1,8 @@
-name: ci
+name: CI
 on:
+  # a pull request runs these itself, so a push only counts on main
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -9,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
+    name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -20,7 +23,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-  oldest-rust:
+  msrv:
+    name: MSRV (1.90)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
