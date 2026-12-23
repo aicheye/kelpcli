@@ -257,8 +257,10 @@ impl App {
                 }
                 trash::delete_all(&paths)?;
                 self.browse.marked.clear();
-                self.push_undo(Undo::Trashed(paths.clone()));
-                self.toast(format!("Moved {} to the trash; ctrl+z undoes it", plural(paths.len())), false);
+                if TRASH_UNDO {
+                    self.push_undo(Undo::Trashed(paths.clone()));
+                }
+                self.toast(format!("Moved {} to the trash{}", plural(paths.len()), if TRASH_UNDO { "; ctrl+z undoes it" } else { "" }), false);
                 self.browse.load();
             }
             Act::Copy | Act::Cut => {
@@ -316,8 +318,8 @@ impl App {
                 self.start_input(InputKind::GoTo, here);
             }
             Act::GoHome => {
-                if let Some(h) = std::env::var_os("HOME") {
-                    self.browse.cd(h.into());
+                if let Some(h) = crate::disk::home() {
+                    self.browse.cd(h);
                 }
             }
             Act::StageFile => {
@@ -402,11 +404,6 @@ impl App {
         Ok(())
     }
 
-    pub fn edit_path(&mut self, path: &str, line: u32) {
-        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or("vi".into());
-        self.pending = Some(vec![editor, format!("+{line}"), path.into()]);
-    }
-
     /// Browse-mode text inputs, run on enter. Filter runs on every key.
     pub fn files_submit(&mut self, kind: &InputKind, text: &str) -> Result<()> {
         match kind {
@@ -438,8 +435,11 @@ impl App {
                 }
             }
             InputKind::GoTo => {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let p = std::path::PathBuf::from(text.replacen('~', &home, 1));
+                // only a ~ in front is the home folder: names can hold one
+                let p = match (text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')), crate::disk::home()) {
+                    (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+                    _ => std::path::PathBuf::from(text),
+                };
                 if p.is_dir() {
                     self.browse.cd(p);
                 } else if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
@@ -454,6 +454,31 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Whether kelp can take files back out of the trash. macOS has no way to ask
+/// where a file in the trash came from.
+const TRASH_UNDO: bool = cfg!(not(target_os = "macos"));
+
+#[cfg(target_os = "macos")]
+fn untrash(_: &[PathBuf]) -> Result<usize> {
+    bail!("kelp cannot take files out of the macOS trash: use Put Back in Finder")
+}
+
+/// Puts the newest trash entry of each path back. Returns how many there were.
+#[cfg(not(target_os = "macos"))]
+fn untrash(paths: &[PathBuf]) -> Result<usize> {
+    let mut items = trash::os_limited::list()?;
+    items.sort_by_key(|i| std::cmp::Reverse(i.time_deleted));
+    let mut back = vec![];
+    for p in paths {
+        if let Some(i) = items.iter().position(|i| &i.original_path() == p) {
+            back.push(items.remove(i));
+        }
+    }
+    let n = back.len();
+    trash::os_limited::restore_all(back).map_err(|e| anyhow::anyhow!("Could not restore: {e}"))?;
+    Ok(n)
 }
 
 /// A file change that ctrl+z can take back.
@@ -471,18 +496,7 @@ impl Undo {
     fn revert(self) -> Result<String> {
         Ok(match self {
             Undo::Trashed(paths) => {
-                // the newest trash entry for each path
-                let mut items = trash::os_limited::list()?;
-                items.sort_by_key(|i| std::cmp::Reverse(i.time_deleted));
-                let mut back = vec![];
-                for p in &paths {
-                    if let Some(i) = items.iter().position(|i| &i.original_path() == p) {
-                        back.push(items.remove(i));
-                    }
-                }
-                let n = back.len();
-                trash::os_limited::restore_all(back).map_err(|e| anyhow::anyhow!("Could not restore: {e}"))?;
-                format!("Restored {} from the trash", plural(n))
+                format!("Restored {} from the trash", plural(untrash(&paths)?))
             }
             Undo::Created(paths) => {
                 trash::delete_all(&paths)?;
@@ -522,8 +536,8 @@ impl App {
     /// git, for quick open in the palette.
     pub fn file_items(&self) -> Vec<Item> {
         let (base, list) = if self.in_git {
-            let out = crate::git::git(&["ls-files", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
-            (PathBuf::from(&self.state.root), out.lines().map(String::from).collect::<Vec<_>>())
+            let out = crate::git::git(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
+            (PathBuf::from(&self.state.root), out.split('\0').filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>())
         } else {
             let mut v = vec![];
             walk(&self.browse.cwd, &self.browse.cwd, &mut v, 0);

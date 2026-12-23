@@ -5,7 +5,9 @@ mod checkpoints;
 mod setup;
 mod changes;
 mod cli;
+mod config;
 mod diff;
+mod disk;
 mod edit;
 mod files;
 mod ide;
@@ -451,7 +453,7 @@ impl App {
             return;
         }
         self.followed = Some(self.browse.cwd.clone());
-        let root = std::process::Command::new("git")
+        let root = crate::git::cmd()
             .args(["-C", &self.browse.cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
             .output()
             .ok()
@@ -478,7 +480,7 @@ impl App {
         }
         let moved = self.synced.as_ref() != Some(&key);
         self.synced = Some(key);
-        let root = std::process::Command::new("git")
+        let root = crate::git::cmd()
             .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
             .output()
             .ok()
@@ -592,8 +594,7 @@ impl App {
                 let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                 let v = serde_json::json!({ "path": s.path, "start": s.start.0 + 1, "end": s.end.0 + 1, "text": s.text, "at": at });
                 let raw = v.to_string();
-                let _ = std::fs::create_dir_all(file.parent().unwrap());
-                let _ = std::fs::write(&file, &raw);
+                let _ = disk::write_quick(&file, &raw);
                 *self.shared_file.lock().unwrap() = Some((file, raw));
             }
             None => remove_own(&self.shared_file),
@@ -1207,7 +1208,7 @@ impl App {
                         InputKind::GoTo => " enter: go | esc: cancel ",
                         InputKind::Note { .. } => " enter: save | esc: cancel ",
                     },
-                    if inp.missed { Style::new().fg(style::DEL) } else { style::chrome() },
+                    if inp.missed { Style::new().fg(style::del()) } else { style::chrome() },
                 )
                 .right_aligned(),
             );
@@ -1216,7 +1217,7 @@ impl App {
         let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
         for (i, line) in rows.iter().enumerate().skip(first).take(lines) {
             // the last search shows as selected until a key keeps or replaces it
-            let st = if inp.fresh { Style::new().bg(style::SEL) } else if rule == Some(i) { style::chrome() } else { Style::new() };
+            let st = if inp.fresh { Style::new().bg(style::sel()) } else if rule == Some(i) { style::chrome() } else { Style::new() };
             Line::styled(line.as_str(), st).render(Rect { y: inner.y + (i - first) as u16, height: 1, ..inner }, buf);
         }
         let cy = cur - first;
@@ -1263,21 +1264,21 @@ impl App {
             View::Changes => tilde(st.root.clone()),
             View::Edit => tilde(self.editor.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default()),
         };
-        let mut spans = vec![Span::styled(path, Style::new().fg(style::MOD))];
+        let mut spans = vec![Span::styled(path, Style::new().fg(style::changed()))];
         if self.in_git {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(st.branch.clone(), style::focus()));
             // the colours of the Push and Pull buttons in the git pane
             if st.ahead > 0 {
-                spans.push(Span::styled(format!("  {}", to_push(st.ahead as usize)), Style::new().fg(style::MOD)));
+                spans.push(Span::styled(format!("  {}", to_push(st.ahead as usize)), Style::new().fg(style::changed())));
             }
             if st.behind > 0 {
-                spans.push(Span::styled(format!("  {}", to_pull(st.behind as usize)), Style::new().fg(style::REMOTE)));
+                spans.push(Span::styled(format!("  {}", to_pull(st.behind as usize)), Style::new().fg(style::remote())));
             }
             if let Some(op) = st.op {
                 let c = if st.conflicts > 0 { format!("{op}, {}", plural(st.conflicts, "conflict")) } else { format!("{op}, ready to continue") };
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(c, Style::new().fg(style::DEL).add_modifier(ratatui::style::Modifier::BOLD)));
+                spans.push(Span::styled(c, Style::new().fg(style::del()).add_modifier(ratatui::style::Modifier::BOLD)));
             }
         }
         let right = match self.view {
@@ -1338,7 +1339,7 @@ impl App {
         if let Some(counts) = lines {
             // the words and colours of the bars: an edited line is changed, not added and removed
             let parts: Vec<(usize, &str, ratatui::style::Color)> =
-                counts.into_iter().zip([("added", style::ADD), ("changed", style::MOD), ("removed", style::DEL)]).filter(|(n, _)| *n > 0).map(|(n, (w, c))| (n, w, c)).collect();
+                counts.into_iter().zip([("added", style::add()), ("changed", style::changed()), ("removed", style::del())]).filter(|(n, _)| *n > 0).map(|(n, (w, c))| (n, w, c)).collect();
             if parts.is_empty() {
                 right.push((5, vec![Span::styled("no changes in this file", style::chrome())]));
             } else {
@@ -1352,19 +1353,19 @@ impl App {
                 right.push((5, vec![Span::styled("no changes", style::chrome())]));
             }
             if st.conflicts > 0 {
-                right.push((0, vec![Span::styled(plural(st.conflicts, "conflict"), Style::new().fg(style::DEL))]));
+                right.push((0, vec![Span::styled(plural(st.conflicts, "conflict"), Style::new().fg(style::del()))]));
             }
             if st.staged > 0 {
                 right.push((2, vec![Span::styled(format!("✓ {} staged", plural(st.staged, "file")), bold)]));
             }
             if st.changed > 0 {
-                right.push((2, vec![Span::styled(format!("{} changed", plural(st.changed, "file")), Style::new().fg(style::MOD))]));
+                right.push((2, vec![Span::styled(format!("{} changed", plural(st.changed, "file")), Style::new().fg(style::changed()))]));
             }
         }
         if !self.stashes.is_empty() {
             let n = self.stashes.len();
             let stashes = if n == 1 { "≡ 1 stash".to_string() } else { format!("≡ {n} stashes") };
-            right.push((4, vec![Span::styled(stashes, Style::new().fg(style::STASH))]));
+            right.push((4, vec![Span::styled(stashes, Style::new().fg(style::stash()))]));
         }
         // shown only while one works: its stop is a toast
         if let Some(s) = self.agents.status() {
@@ -1430,11 +1431,11 @@ impl App {
         let w = lines.iter().map(|l| unicode_width::UnicodeWidthStr::width(l.as_ref())).max().unwrap_or(0) as u16 + 4;
         let r = Rect { x: screen.width.saturating_sub(w + 1), y: 1, width: w.min(screen.width), height: (lines.len() as u16 + 2).min(screen.height.saturating_sub(1)) };
         Clear.render(r, buf);
-        let border = if err { Style::new().fg(style::DEL) } else { style::chrome() };
+        let border = if err { Style::new().fg(style::del()) } else { style::chrome() };
         let block = Block::bordered().border_style(border);
         let inner = block.inner(r);
         block.render(r, buf);
-        let st = if err { Style::new().fg(style::DEL) } else { Style::new() };
+        let st = if err { Style::new().fg(style::del()) } else { Style::new() };
         for (i, l) in lines.iter().enumerate().take(inner.height as usize) {
             Line::styled(format!(" {l}"), st).render(Rect { y: inner.y + i as u16, height: 1, ..inner }, buf);
         }
@@ -1520,6 +1521,9 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) -> Result<()> {
+        // the keys of config.toml stand for kelp's own
+        let typing = self.input.is_some() || self.picker.is_some() || (self.view == View::Edit && self.editor.as_ref().is_some_and(|e| e.typing));
+        let k = config::remap(&config::get().keys, k, typing);
         // the keys take over: nothing stays lit under a mouse that is not in use
         (self.mouse, self.browse.mouse, self.git_hover) = (None, None, None);
         if self.input.is_some() {
@@ -1987,10 +1991,11 @@ Usage:
   kelp note add <file>:<line> [--old] <text>
   kelp note reply <id> <text>
   kelp note rm <id>
+  kelp config [path|init]  check the settings file, say where it is, or make one
   kelp setup [agent...]  install the hooks below into Claude Code, Codex and opencode
                         (t3code uses the Claude Code and Codex ones)
   kelp setup --remove [agent...]  take them out again
-  kelp hook prompt|stop  agent hooks: a checkpoint per prompt, and new notes
+  kelp hook prompt|stop [--agent <name>]  agent hooks: a checkpoint per prompt, and new notes
   kelp pr [number]      add the open review threads of a GitHub pull request as
                         notes (default: the pull request of this branch; needs gh)
   kelp --help | --version
@@ -2030,8 +2035,7 @@ fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {
-            print!("{HELP}");
-            return Ok(());
+            return cli::say(HELP);
         }
         Some("-V" | "--version") => {
             println!("kelp {}", env!("CARGO_PKG_VERSION"));
@@ -2041,7 +2045,8 @@ fn main() -> Result<()> {
             anyhow::bail!("Unknown option {a}. See kelp --help");
         }
         Some("note") => return cli::note(&args[1..]),
-        Some("hook") => return cli::hook(args.get(1).map_or("", String::as_str)),
+        Some("hook") => return cli::hook(&args[1..]),
+        Some("config") => return config::run(&args[1..]),
         Some("setup") => return setup::setup(&args[1..]),
         Some("pr") => return pr::run(&args[1..]),
         _ => {}
@@ -2061,7 +2066,7 @@ fn main() -> Result<()> {
         // one word that is neither a path nor a git revision is a new file
         let rev = git::git(&["rev-parse", "-q", "--revs-only", a]).is_ok_and(|o| !o.trim().is_empty());
         // unless it is a command with a typo: `kelp stup` should not open an empty file
-        let near = ["note", "hook", "setup", "diff", "help"].into_iter().find(|c| edits(a, c) <= if a.len() > 4 { 2 } else { 1 });
+        let near = ["note", "hook", "setup", "diff", "help", "config"].into_iter().find(|c| edits(a, c) <= if a.len() > 4 { 2 } else { 1 });
         if let (false, Some(cmd)) = (rev, near.filter(|_| !a.contains(['.', '/']))) {
             anyhow::bail!("Unknown command {a}. Did you mean: kelp {cmd}? For a new file with this name: kelp ./{a}");
         }
@@ -2072,6 +2077,14 @@ fn main() -> Result<()> {
     }
     let start_dir = if start.is_dir() { start.clone() } else { start.parent().map(PathBuf::from).unwrap_or(start.clone()) };
     std::env::set_current_dir(&start_dir)?;
+    // the paths typed after -- count from the folder kelp was started in
+    if let Some(i) = args.iter().position(|a| a == "--") {
+        let prefix = git::git(&["rev-parse", "--show-prefix"]).unwrap_or_default();
+        for p in args[i + 1..].iter_mut().filter(|p| !p.starts_with([':', '/'])) {
+            p.insert_str(0, prefix.trim_end_matches('\n'));
+        }
+        let _ = git::TYPED.set(args.clone());
+    }
     // git prints paths from the repository root, so work from there
     let root = git::git(&["rev-parse", "--show-toplevel"]).ok().map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let in_git = root.is_some();
@@ -2088,6 +2101,13 @@ fn main() -> Result<()> {
     let tints = style::Tints::detect_cached();
 
     let mut term = ratatui::init();
+    // a crash puts the screen back (ratatui) and also stops the mouse reports,
+    // which would fill the shell with codes. The lock file goes on the next start
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, crossterm::event::DisableBracketedPaste, crossterm::cursor::SetCursorStyle::DefaultUserShape);
+        hook(info);
+    }));
     let images = Some(image_picker());
     crossterm::execute!(std::io::stdout(), EnableMouseCapture, crossterm::event::EnableBracketedPaste, crossterm::cursor::SetCursorStyle::SteadyBar)?;
 
@@ -2107,7 +2127,7 @@ fn main() -> Result<()> {
         git_undos: vec![],
         undo_order: vec![],
         synced: None,
-        ide: ide::Ide::start(&std::env::current_dir()?.to_string_lossy()),
+        ide: if config::get().ide.enabled { ide::Ide::start(&std::env::current_dir()?.to_string_lossy()) } else { None },
         focus: Focus::Diff,
         in_git,
         browse: b,
@@ -2192,12 +2212,17 @@ fn main() -> Result<()> {
         && let Err(e) = app.run_act(Act::EditFile(start.clone(), 1), false) {
             app.toast(format!("{e:#}"), true);
         }
+    if let Some(e) = config::error() {
+        app.toast(format!("The settings are not used. {}", e.split_whitespace().collect::<Vec<_>>().join(" ")), true);
+    }
     // these signals set a flag instead of ending the process, so the lock
     // file is removed and the terminal is put back on the way out
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
         let _ = signal_hook::flag::register(sig, stop.clone());
     }
+    // ctrl+c in a program that kelp opened over its window reaches kelp too: it is not for kelp
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Default::default());
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     watch_terminal(stop.clone(), finished.clone(), app.ide.as_ref().map(|i| i.lock_path()), app.shared_file.clone());
     let res = loaded.and_then(|_| run(&mut term, &mut app, &stop));

@@ -25,7 +25,8 @@ impl Job {
         let program = program.to_string();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let out = Command::new(program)
+            let mut cmd = if program == "git" { crate::git::cmd() } else { Command::new(program) };
+            let out = cmd
                 .args(&args)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_EDITOR", "true")

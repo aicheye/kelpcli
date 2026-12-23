@@ -11,9 +11,7 @@ fn path() -> Option<PathBuf> {
 }
 
 fn state(name: &str) -> Option<PathBuf> {
-    let base = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-    let base = base.or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("kelp").join(name))
+    Some(crate::disk::state_dir()?.join(name))
 }
 
 /// Most folders remembered.
@@ -42,8 +40,7 @@ pub fn remember_folder(dir: &str) {
     let Some(p) = state("folders") else { return };
     let text = std::fs::read_to_string(&p).unwrap_or_default();
     let list = put_first(text.lines().map(String::from).collect(), dir);
-    let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-    let _ = std::fs::write(p, list.join("\n") + "\n");
+    let _ = crate::disk::write(&p, list.join("\n") + "\n");
 }
 
 /// Repositories in the same folders as `recent` that are not in it: a
@@ -109,8 +106,7 @@ pub fn save(app: &App) {
         "wrap": app.diff.wrap,
         "hidden": app.browse.hidden,
     });
-    let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-    let _ = std::fs::write(p, v.to_string());
+    let _ = crate::disk::write(&p, v.to_string());
 }
 
 #[cfg(test)]

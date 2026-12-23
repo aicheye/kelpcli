@@ -2,6 +2,13 @@
 name = "kelpcli"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
+description = "Browse files, review changes and edit them in one terminal window, next to a coding agent"
+repository = "https://github.com/aicheye/kelpcli"
+readme = "README.md"
+keywords = ["git", "diff", "tui", "terminal", "agent"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["/.github", "/FEEDBACK.md"]
 
 [[bin]]
 name = "kelp"
@@ -29,6 +36,14 @@ textwrap = "0.16.4"
 trash = "5.4.2"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 two-face = "0.5.3"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [dev-dependencies]
+portable-pty = "0.9.0"
 proptest = { version = "1", default-features = false, features = ["std"] }
+vt100 = "0.18.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -314,7 +314,7 @@ pub fn commit_in(args: &[String]) -> Option<String> {
     let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     match args {
         [one] => one.strip_suffix("^!").map(String::from),
-        [a, b] if a == git::EMPTY_TREE => Some(b.clone()),
+        [a, b] if git::is_empty_tree(a) => Some(b.clone()),
         _ => None,
     }
 }
@@ -668,7 +668,7 @@ impl App {
                 if self.state.upstream {
                     self.job("Pushing", "Pushed", &["push"]);
                 } else {
-                    self.job("Pushing", "Pushed", &["push", "-u", "origin", "HEAD"]);
+                    self.job("Pushing", "Pushed", &["push", "-u", &git::publish_remote(), "HEAD"]);
                 }
             }
             Act::Pull => {
@@ -737,7 +737,7 @@ impl App {
             Act::NewBranch => self.start_input(InputKind::NewBranch { from: None }, String::new()),
             Act::NewBranchFrom(c) => self.start_input(InputKind::NewBranch { from: Some(c) }, String::new()),
             Act::RenameBranch(b) => self.start_input(InputKind::RenameBranch(b.clone()), b),
-            Act::PushBranch(b) => self.job("Pushing", "Pushed", &["push", "-u", "origin", &b]),
+            Act::PushBranch(b) => self.job("Pushing", "Pushed", &["push", "-u", &git::publish_remote(), &b]),
             Act::DeleteRemoteBranch(ref b) => {
                 let Some((remote, name)) = b.split_once('/') else { bail!("{b} is not a remote branch") };
                 if !confirmed {
@@ -941,7 +941,7 @@ impl App {
                 if !confirmed {
                     return ask(self, format!("Replace {now} with its version from {short}? ctrl+z brings this one back"), a.clone());
                 }
-                let old = std::process::Command::new("git").args(["show", &format!("{c}:{then}")]).output()?;
+                let old = crate::git::cmd().args(["show", &format!("{c}:{then}")]).output()?;
                 if !old.status.success() {
                     bail!("{then} is not in {short}");
                 }

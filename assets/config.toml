@@ -1,0 +1,42 @@
+# kelp settings. Lines that start with "#:" are the defaults: take the "#: "
+# away to change one. Kelp reads this file when it starts. Check it with
+# `kelp config`.
+
+# A key you press, and the kelp key it stands for. `?` in kelp lists kelp's
+# keys. Names: a character, enter, esc, tab, space, backspace, delete, insert,
+# up, down, left, right, home, end, pageup, pagedown, f1 to f24, with ctrl+,
+# alt+ or shift+ in front. A plain character still types itself in a text box.
+#: [keys]
+#: "ctrl+p" = "ctrl+p"
+
+# A colour is a number of your terminal's palette (0 to 255), a name such as
+# "green", or "#3fb950".
+#: [theme]
+#: background = "auto"      # "auto" asks the terminal; or "dark", "light"
+#: muted = 8                # borders, hints, times
+#: added = 2
+#: removed = 1
+#: changed = 11             # also: not pushed
+#: folder = 4
+#: stash = 5
+#: remote = 6
+# On a light background these three default to 254, 252 and 250.
+#: selection = 236          # behind the selected row
+#: text_selection = 239     # behind selected text in the editor
+#: scrollbar = 240
+
+# What the hooks from `kelp setup` do when you send a prompt.
+#: [hooks]
+#: checkpoints = true       # save your files before the agent starts
+#: notes = true             # pass on your new notes
+#: ask_for_replies = true   # ask once when the agent stops with a note unanswered
+#: selection = true         # pass on the lines you selected
+#: selection_lines = 200    # at most this many of them
+
+#: [checkpoints]
+#: keep = 200
+#: max_file_mb = 50         # larger untracked files are left out
+
+# The connection that Claude Code's /ide uses.
+#: [ide]
+#: enabled = true

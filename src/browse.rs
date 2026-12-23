@@ -90,11 +90,17 @@ pub type Letters = HashMap<PathBuf, char>;
 pub fn git_letters(dir: &Path) -> Letters {
     let mut all = Letters::new();
     let Some(root) = dir.ancestors().find(|a| a.join(".git").exists()) else { return all };
-    let Ok(out) = std::process::Command::new("git").args(["--no-optional-locks", "status", "--porcelain=v1", "-z"]).current_dir(dir).output() else {
+    let Ok(out) = crate::git::cmd().args(["--no-optional-locks", "status", "--porcelain=v1", "-z"]).current_dir(dir).output() else {
         return all;
     };
-    for entry in String::from_utf8_lossy(&out.stdout).split('\0') {
+    let out = String::from_utf8_lossy(&out.stdout);
+    let mut entries = out.split('\0');
+    while let Some(entry) = entries.next() {
         let (Some(xy), Some(rel)) = (entry.get(..2), entry.get(3..)) else { continue };
+        // the entry after a renamed file is only its old name
+        if xy.contains(['R', 'C']) {
+            entries.next();
+        }
         let c = match xy {
             "??" => '?',
             x if x.contains('U') => 'U',
@@ -416,7 +422,7 @@ impl Browse {
 
     fn icon(&self, e: &Entry) -> (String, Color) {
         if e.dir {
-            return ("\u{f07b}".into(), style::DIR);
+            return ("\u{f07b}".into(), style::dir());
         }
         let theme = Some(if self.dark { devicons::Theme::Dark } else { devicons::Theme::Light });
         let i = devicons::icon_for_file(devicons::File::new(&e.path), &theme);
@@ -429,9 +435,9 @@ impl Browse {
     /// One row of a folder list: mark, icon, name and git status.
     fn row(&self, buf: &mut Buffer, r: Rect, e: &Entry, sel: bool, current: bool) {
         let mut name_style = if e.dir {
-            Style::new().fg(style::DIR)
+            Style::new().fg(style::dir())
         } else if e.exec {
-            Style::new().fg(style::ADD)
+            Style::new().fg(style::add())
         } else {
             Style::new()
         };
@@ -440,14 +446,14 @@ impl Browse {
             name_style = style::chrome();
         }
         if sel {
-            let st = if current { style::selected() } else { Style::new().bg(style::SEL) };
+            let st = if current { style::selected() } else { Style::new().bg(style::sel()) };
             buf.set_style(r, st);
             name_style = name_style.patch(st);
         }
         let marked = self.marked.contains(&e.path);
         let (icon, color) = self.icon(e);
         let mut spans = vec![
-            Span::styled(if marked { "▌" } else { " " }, Style::new().fg(style::MOD)),
+            Span::styled(if marked { "▌" } else { " " }, Style::new().fg(style::changed())),
             Span::styled(format!("{icon} "), Style::new().fg(color)),
         ];
         // the letters the filter matched are bold yellow, as in the palette
@@ -455,7 +461,7 @@ impl Browse {
             Some((a, b)) => {
                 let part = |from: usize, to: usize| e.name.chars().skip(from).take(to - from).collect::<String>();
                 spans.push(Span::styled(part(0, a), name_style));
-                spans.push(Span::styled(part(a, b), name_style.patch(style::focus()).fg(style::MOD)));
+                spans.push(Span::styled(part(a, b), name_style.patch(style::focus()).fg(style::changed())));
                 spans.push(Span::styled(part(b, usize::MAX), name_style));
             }
             None => spans.push(Span::styled(e.name.clone(), name_style)),

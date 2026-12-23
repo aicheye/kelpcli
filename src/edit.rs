@@ -13,8 +13,6 @@ use ratatui_textarea::{CursorMove, TextArea};
 use std::path::PathBuf;
 
 const TAB: usize = 4;
-/// selected text; one step lighter than the cursor line
-const SELECTION: Color = Color::Indexed(239);
 
 /// The commit that last changed a line. No hash: the line is not committed yet.
 #[derive(Clone, Default, PartialEq)]
@@ -893,7 +891,7 @@ impl Editor {
         }
         use std::io::Write;
         let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) else { anyhow::bail!("No file to blame") };
-        let mut git = std::process::Command::new("git")
+        let mut git = crate::git::cmd()
             .arg("-C")
             .arg(dir)
             .args(["blame", "--line-porcelain", "--contents", "-", "--"])
@@ -992,7 +990,7 @@ impl Editor {
             let row = Rect { x: area.x, y: area.y + y as u16, width: area.width, height: 1 };
             let is_cur = r == cr;
             if is_cur {
-                buf.set_style(row, Style::new().bg(style::SEL));
+                buf.set_style(row, Style::new().bg(style::sel()));
             }
             let num_style = if is_cur { style::focus() } else { style::chrome() };
             // who last changed the line and how long ago, on the first line of each run of one commit
@@ -1075,10 +1073,10 @@ impl Editor {
                     if r != r2 {
                         let end = col_of(line, b);
                         if end >= self.left && end - self.left < w {
-                            buf[(x0 + (end - self.left) as u16, row.y)].set_style(Style::new().bg(SELECTION));
+                            buf[(x0 + (end - self.left) as u16, row.y)].set_style(Style::new().bg(style::text_sel()));
                         }
                     }
-                    paint(buf, a, b, Style::new().bg(SELECTION));
+                    paint(buf, a, b, Style::new().bg(style::text_sel()));
                 }
         }
         if n == 1 && lines[0].is_empty() {
@@ -1157,11 +1155,11 @@ fn parse_blame(out: &str) -> Vec<BlameLine> {
 pub fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let inside = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--is-inside-work-tree"]).output().ok()?;
+    let inside = crate::git::cmd().arg("-C").arg(dir).args(["rev-parse", "--is-inside-work-tree"]).output().ok()?;
     if !inside.status.success() {
         return None;
     }
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["show", &format!(":./{name}")]).env("GIT_OPTIONAL_LOCKS", "0").output().ok()?;
+    let out = crate::git::cmd().arg("-C").arg(dir).args(["show", &format!(":./{name}")]).env("GIT_OPTIONAL_LOCKS", "0").output().ok()?;
     if !out.status.success() {
         return Some(vec![]);
     }

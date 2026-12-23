@@ -43,31 +43,36 @@ pub struct Ide {
     last: Option<Selection>,
 }
 
-fn token() -> String {
+/// None without random bytes: a token that can be guessed is worse than no server.
+fn token() -> Option<String> {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).ok()?;
+    Some(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// The folder where Claude Code looks for editors.
+fn lock_dir() -> Option<PathBuf> {
+    Some(crate::disk::claude_dir()?.join("ide"))
 }
 
 /// Port and token by folder, kept in ~/.cache/kelp/ide.json. A restarted
 /// kelp takes them again, so Claude Code's retries to the old address connect.
-fn saved() -> (PathBuf, Value) {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let p = PathBuf::from(home).join(".cache/kelp/ide.json");
-    let v = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    (p, v)
+fn saved() -> Option<(PathBuf, Value)> {
+    let p = crate::disk::home()?.join(".cache/kelp/ide.json");
+    // others could read the tokens in the file of an earlier version: they are not used again
+    let open = std::fs::metadata(&p).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
+    let v = std::fs::read_to_string(&p).ok().filter(|_| !open).and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    Some((p, v))
 }
 
 fn listen(root: &str) -> Option<(TcpListener, String)> {
-    let (path, mut all) = saved();
+    let (path, mut all) = saved()?;
     let old = &all[root];
     // whether the kelp that holds this folder's saved port still runs
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let locks = lock_dir()?;
     let holder_alive = || {
         old["port"].as_u64().is_some_and(|port| {
-            let lock = std::fs::read_to_string(home.join(format!(".claude/ide/{port}.lock"))).ok();
+            let lock = std::fs::read_to_string(locks.join(format!("{port}.lock"))).ok();
             let v: Value = lock.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             v["ideName"] == "kelp" && alive(v["pid"].as_u64().unwrap_or(0))
         })
@@ -90,13 +95,12 @@ fn listen(root: &str) -> Option<(TcpListener, String)> {
     }
     // first start here, or the old port is taken
     let l = TcpListener::bind("127.0.0.1:0").ok()?;
-    let tk = token();
+    let tk = token()?;
     // another kelp window on this folder keeps its saved port: this window's is not saved over it
     let other_window = holder_alive();
     if !other_window {
         all[root] = json!({"port": l.local_addr().ok()?.port(), "token": tk});
-        let _ = std::fs::create_dir_all(path.parent()?);
-        let _ = std::fs::write(&path, all.to_string());
+        let _ = crate::disk::write_private(&path, all.to_string());
     }
     Some((l, tk))
 }
@@ -114,7 +118,7 @@ impl Ide {
                 std::thread::spawn(move || serve(stream, sh, tk, tx));
             }
         });
-        let dir = PathBuf::from(std::env::var("HOME").ok()?).join(".claude/ide");
+        let dir = lock_dir()?;
         std::fs::create_dir_all(&dir).ok()?;
         // a kelp that was killed leaves its lock file; remove those whose process is gone
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -139,7 +143,8 @@ impl Ide {
             "transport": "ws",
             "authToken": self.token,
         });
-        let _ = std::fs::write(&self.lock, lock.to_string());
+        // the token in it lets a program read the selection and open files here
+        let _ = crate::disk::write_private(&self.lock, lock.to_string());
         self.shared.lock().unwrap().root = root.into();
     }
 
@@ -230,6 +235,8 @@ fn serve(stream: TcpStream, sh: Arc<Mutex<Shared>>, token: String, cmds: Sender<
             Err(e)
         }
     };
+    // a connection that never says hello does not hold its thread for good
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut ws = match tungstenite::accept_hdr(stream, check) {
         Ok(ws) => ws,
         Err(e) => {
@@ -404,6 +411,9 @@ mod tests {
         let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("kelp-ide-test-{}", std::process::id()));
         unsafe { std::env::set_var("HOME", &home) };
+        // a saved file with something else in it is started over, not a crash
+        std::fs::create_dir_all(home.join(".cache/kelp")).unwrap();
+        std::fs::write(home.join(".cache/kelp/ide.json"), "[1]").unwrap();
         let (l, t) = super::listen("/repo").unwrap();
         let port = l.local_addr().unwrap().port();
         drop(l);

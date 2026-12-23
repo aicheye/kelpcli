@@ -1129,7 +1129,7 @@ impl Diff {
         let status = Span::styled(format!("{} ", file.status), Style::new().fg(style::status(file.status)));
         let (label, label_style) = match file.section {
             Section::Staged => ("  ✓ staged", style::focus()),
-            Section::Conflicts => ("  conflict", Style::new().fg(style::DEL)),
+            Section::Conflicts => ("  conflict", Style::new().fg(style::del())),
             _ => ("", style::chrome()),
         };
         // words, since nothing else on the row tells it from a file not read yet
@@ -1142,16 +1142,16 @@ impl Diff {
             Span::styled(from, style::chrome().patch(st)),
             Span::styled(file.path.clone(), st),
             Span::styled(label, label_style),
-            Span::styled(since, Style::new().fg(style::MOD)),
+            Span::styled(since, Style::new().fg(style::changed())),
         ])
         .render(r, buf);
         // as in the git pane: a count of zero is left out
         let mut counts = vec![];
         if file.added > 0 {
-            counts.push(Span::styled(format!("+{}", file.added), Style::new().fg(style::ADD)));
+            counts.push(Span::styled(format!("+{}", file.added), Style::new().fg(style::add())));
         }
         if file.removed > 0 {
-            counts.push(Span::styled(format!(" −{}", file.removed), Style::new().fg(style::DEL)));
+            counts.push(Span::styled(format!(" −{}", file.removed), Style::new().fg(style::del())));
         }
         counts.push(Span::raw(" "));
         if !file.hunks.is_empty() {
@@ -1248,14 +1248,14 @@ impl Diff {
     fn cell(&self, buf: &mut Buffer, area: Rect, line: Option<&Code>, col: Col, sel: bool, (shift, part): (usize, usize)) {
         let Some(line) = line else {
             if sel {
-                buf.set_style(area, Style::new().bg(style::SEL));
+                buf.set_style(area, Style::new().bg(style::sel()));
             }
             return;
         };
         let (rail, bg, sign) = match line.kind {
-            Kind::Add => (style::ADD, Some(self.tints.add), "+"),
-            Kind::Del => (style::DEL, Some(self.tints.del), "-"),
-            Kind::Ctx => (style::GREY, None, " "),
+            Kind::Add => (style::add(), Some(self.tints.add), "+"),
+            Kind::Del => (style::del(), Some(self.tints.del), "-"),
+            Kind::Ctx => (style::grey(), None, " "),
         };
         let row_style = if sel {
             style::selected()
@@ -1272,8 +1272,8 @@ impl Diff {
             Col::New => format!("{} ", num(line.new)),
         };
         let sign_style = match line.kind {
-            Kind::Add => Style::new().fg(style::ADD),
-            Kind::Del => Style::new().fg(style::DEL),
+            Kind::Add => Style::new().fg(style::add()),
+            Kind::Del => Style::new().fg(style::del()),
             Kind::Ctx => style::chrome(),
         };
         let mut spans = vec![
@@ -1371,8 +1371,8 @@ impl Diff {
                     // staged files will be committed; a full-width rule marks the split
                     let (title, what, color) = match sec {
                         Section::Staged => ("Staged", "will be committed", ratatui::style::Color::Reset),
-                        Section::Conflicts => ("Conflicts", "fix these first", style::DEL),
-                        _ => ("Changes", "not staged", style::MOD),
+                        Section::Conflicts => ("Conflicts", "fix these first", style::del()),
+                        _ => ("Changes", "not staged", style::changed()),
                     };
                     let files = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
                     let head = vec![
@@ -1392,6 +1392,7 @@ impl Diff {
                         ('U', _) if self.unmarked.contains(&file.path) => "No conflict markers are left in the file: mark it resolved (s)",
                         ('U', _) => "Conflict: fix it in your editor (e), then mark it resolved (s)",
                         (_, true) => "Binary file, not shown",
+                        _ if file.large => "A large file, not shown: a stages it",
                         ('?', _) if file.path.ends_with('/') => "A folder with its own git repository: its files are not shown here",
                         ('?' | 'A', _) => "An empty file",
                         ('D', _) => "An empty file, removed",

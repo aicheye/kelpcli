@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.1.0 (not released yet)
+
+The first release.
+
+- `config.toml`: colours, keys, what the hooks do, checkpoint limits and the
+  `/ide` connection. `kelp config init` writes one.
+- Kelp builds on macOS.
+- Any agent can use the hooks: `kelp hook prompt --agent <name>`. Replies show
+  the name of the agent that wrote them. **Run `kelp setup` again** to update
+  hooks from an earlier build; in Codex, then run `/hooks` once.
+- The selection and the scrollbar are readable on a light background.
+- Kelp works whatever the user's git settings or language are, in
+  repositories with SHA-256 ids, with a `$CLAUDE_CONFIG_DIR`, and publishes to
+  the remote there is when none is called origin.
+
+Fixed:
+
+- `kelp setup` wrote over a settings file it could not read.
+- Notes and replies written at the same moment by two processes could be lost.
+- Notes were sent again with every prompt in a folder with a space in its path,
+  and a new note was not sent when it got the id of a deleted one.
+- Staging `[id].txt` also staged `i.txt`.
+- An untracked link to a device, such as `/dev/zero`, filled the memory.
+- Checkpoints failed without a git name and address, next to a nested
+  repository without commits, when two agents started together, and for good
+  after a hook was killed halfway.
+- Paths after `kelp diff --` count from the current folder.
+- The files that hold the `/ide` token can be read only by their owner.
+- `kelp note list` does not pass control characters on to the terminal.
