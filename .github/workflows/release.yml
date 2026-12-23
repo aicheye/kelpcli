@@ -1,7 +1,7 @@
 # A tag v<version> builds the binaries and makes a draft release with them.
 # Nothing is public until the draft is published by hand. A change to this file
 # builds the binaries too, to test it, and makes no release.
-name: release
+name: Release
 on:
   push:
     tags: ["v*"]
@@ -12,6 +12,7 @@ permissions:
   contents: read
 jobs:
   build:
+    name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +51,7 @@ jobs:
           path: kelp-*.tar.gz*
           if-no-files-found: error
   release:
+    name: Draft release
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
