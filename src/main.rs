@@ -14,6 +14,7 @@ mod ide;
 mod git;
 mod jobs;
 mod notes;
+mod outbox;
 mod picker;
 mod pr;
 mod preview;
@@ -668,7 +669,7 @@ impl App {
     /// Runs twice a second when idle: agent notes, finished jobs, and a
     /// reload when files changed.
     fn tick(&mut self) -> Result<()> {
-        if self.store.refresh()? {
+        if self.store.refresh()? | self.store.collect() {
             self.diff.set_notes(self.store.notes.clone());
         }
         if let Some((job, done)) = &self.job
@@ -1996,8 +1997,9 @@ Usage:
                         (t3code uses the Claude Code and Codex ones)
   kelp setup --remove [agent...]  take them out again
   kelp hook prompt|stop [--agent <name>]  agent hooks: a checkpoint per prompt, and new notes
-  kelp pr [number]      add the open review threads of a GitHub pull request as
-                        notes (default: the pull request of this branch; needs gh)
+  kelp pr [number] [--all]  add the open review threads of a GitHub pull request as
+                        notes (default: the pull request of this branch; needs gh).
+                        only comments by people of the repository, or --all
   kelp --help | --version
 
 Keys (press ? in kelp for all of them):

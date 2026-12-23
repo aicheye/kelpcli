@@ -1,7 +1,7 @@
 //! Where kelp keeps its files, and writing them so that a crash, a full
 //! disk or a second kelp cannot leave half a file.
-use std::io::{Result, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{ErrorKind, Result, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// An environment variable holding a path; unset and empty are the same.
@@ -29,29 +29,106 @@ pub fn claude_dir() -> Option<PathBuf> {
     env_path("CLAUDE_CONFIG_DIR").or_else(|| Some(home()?.join(".claude")))
 }
 
-/// Replaces `path` in one step: readers see the old text or the new one. A
-/// link stays a link, and the file keeps its mode; a new one gets `mode`.
-fn replace(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+/// Writes `bytes` to a new file beside `path`, for a rename over it. The
+/// process id is in its name: two kelps that write at once must not share it.
+fn beside(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<PathBuf> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mode = std::fs::metadata(&path).map_or(mode, |m| m.permissions().mode() & 0o777);
-    // the process id: two kelps that write at once must not share this file
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // a file name has at most 255 bytes, and this one is longer than `path`'s
+    let name: String = name.chars().take(40).collect();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let res = (|| {
         let _ = std::fs::remove_file(&tmp);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        // what the umask took from the mode of a file that is there already comes back
+        if let Ok(m) = std::fs::metadata(path) {
+            f.set_permissions(std::fs::Permissions::from_mode(m.permissions().mode() & 0o777))?;
+        }
         f.write_all(bytes)?;
         if sync {
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &path)
+        Ok(())
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    res
+    res.map(|()| tmp)
+}
+
+fn rename(tmp: &Path, path: &Path) -> Result<()> {
+    std::fs::rename(tmp, path).inspect_err(|_| drop(std::fs::remove_file(tmp)))
+}
+
+/// Replaces `path` in one step: readers see the old text or the new one. A
+/// link stays a link, and the file keeps its mode; a new one gets `mode`.
+fn replace(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    rename(&beside(&path, bytes, mode, sync)?, &path)
+}
+
+/// Whether a new file in place of `path` would lose something: another name
+/// of the same file, its owner, or attributes such as an access list.
+fn needs_its_inode(path: &Path, old: &std::fs::Metadata, new: &std::fs::Metadata) -> bool {
+    // every file has these two, and a new one gets its own
+    let usual: [&[u8]; 2] = [b"security.selinux", b"com.apple.provenance"];
+    let mut names = vec![0u8; 64 << 10];
+    let others = match rustix::fs::listxattr(path, &mut names[..]) {
+        Ok(n) => names[..n].split(|b| *b == 0).any(|a| !a.is_empty() && !usual.contains(&a)),
+        Err(rustix::io::Errno::NOTSUP) => false,
+        Err(_) => true,
+    };
+    old.nlink() > 1 || (old.uid(), old.gid()) != (new.uid(), new.gid()) || others
+}
+
+/// Saves a file of the user's, so that a crash or a full disk does not cost
+/// its text. Mostly by a rename, as above. Where that would lose something,
+/// the file is written over, with a copy of the new text kept until it is done.
+pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let full = |e: &std::io::Error| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded);
+    let old = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        // new: nothing to lose
+        Err(e) if e.kind() == ErrorKind::NotFound => return rename(&beside(&path, bytes, 0o666, true)?, &path),
+        Err(e) => return Err(e),
+    };
+    // a file the user may not write is not replaced, though the folder would allow it
+    drop(std::fs::OpenOptions::new().write(true).open(&path)?);
+    if old.is_file() {
+        match beside(&path, bytes, 0o600, true) {
+            Ok(tmp) => {
+                if std::fs::metadata(&tmp).is_ok_and(|new| !needs_its_inode(&path, &old, &new)) {
+                    return rename(&tmp, &path);
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e) if full(&e) => return Err(e),
+            // a folder where no file can be made
+            Err(_) => {}
+        }
+    }
+    let copy = state_dir().map(|d| d.join("unsaved").join(format!("{}-{}", std::process::id(), path.file_name().unwrap_or_default().to_string_lossy())));
+    let copy = match copy.map(|c| replace(&c, bytes, 0o600, true).map(|()| c)) {
+        Some(Ok(c)) => Some(c),
+        Some(Err(e)) if full(&e) => return Err(e),
+        _ => None,
+    };
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&path)?;
+        f.write_all(bytes)?;
+        f.sync_all().or_else(|e| if old.is_file() { Err(e) } else { Ok(()) })
+    })();
+    match (res, copy) {
+        (Ok(()), Some(c)) => {
+            let _ = std::fs::remove_file(c);
+            Ok(())
+        }
+        (Err(e), Some(c)) => Err(std::io::Error::new(e.kind(), format!("{e}. {} may be cut off; your text is in {}", path.display(), c.display()))),
+        (res, None) => res,
+    }
 }
 
 pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
@@ -119,6 +196,35 @@ mod tests {
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
         // nothing else is left in the folder
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_saved_file_keeps_its_mode_links_and_other_names() {
+        let d = std::env::temp_dir().join(format!("kelp-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let at = |n: &str| d.join(n);
+        let read = |n: &str| std::fs::read_to_string(at(n)).unwrap();
+        let mode = |n: &str, m: u32| std::fs::set_permissions(at(n), std::fs::Permissions::from_mode(m)).unwrap();
+        std::fs::write(at("a"), "old").unwrap();
+        // a mode that the usual umask would cut
+        mode("a", 0o775);
+        std::os::unix::fs::symlink("a", at("link")).unwrap();
+        save(&at("link"), b"new").unwrap();
+        assert_eq!((read("a").as_str(), std::fs::metadata(at("a")).unwrap().permissions().mode() & 0o777), ("new", 0o775));
+        assert!(at("link").is_symlink());
+        // a second name of the same file sees the new text
+        std::fs::hard_link(at("a"), at("b")).unwrap();
+        save(&at("a"), b"newer").unwrap();
+        assert_eq!(read("b"), "newer");
+        // a new file, in a new folder, with the longest name there is
+        let long = format!("sub/{}", "x".repeat(255));
+        save(&at(&long), b"n").unwrap();
+        save(&at(&long), b"m").unwrap();
+        assert_eq!(read(&long), "m");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(d.join("sub")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

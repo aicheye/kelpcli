@@ -368,16 +368,13 @@ impl Editor {
         if self.final_newline {
             text.push_str(nl);
         }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let bytes = if self.latin1 {
             let byte = |c: char| u8::try_from(c as u32).map_err(|_| anyhow::anyhow!("{} is not UTF-8 text, so {c} cannot be saved in it", self.name()));
             text.chars().map(byte).collect::<Result<Vec<u8>>>()?
         } else {
             text.into_bytes()
         };
-        std::fs::write(&self.path, bytes)?;
+        crate::disk::save(&self.path, &bytes)?;
         self.gone = false;
         self.saved = self.ta.lines().to_vec();
         self.base = git_base(&self.path);

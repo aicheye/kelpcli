@@ -40,3 +40,9 @@
 # The connection that Claude Code's /ide uses.
 #: [ide]
 #: enabled = true
+
+# `kelp pr` adds only comments by you and by the owner, members and
+# collaborators of the repository: an agent acts on what a note says. Name
+# others here, such as a review bot. What it writes can quote anyone.
+#: [pr]
+#: trusted = []

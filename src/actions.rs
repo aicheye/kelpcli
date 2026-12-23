@@ -951,7 +951,7 @@ impl App {
                 if let Some(dir) = std::path::Path::new(now).parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
-                std::fs::write(now, old.stdout)?;
+                crate::disk::save(std::path::Path::new(now), &old.stdout)?;
                 self.toast(format!("{now} is as it was in {short}. ctrl+z undoes this"), false);
             }
             Act::ShowCommit(c) => self.navigate(git::commit_args(&c))?,
@@ -1364,7 +1364,7 @@ impl Kept {
         }
         match kept {
             Some(Kept::File(bytes, mode)) => {
-                std::fs::write(path, bytes)?;
+                crate::disk::save(std::path::Path::new(path), &bytes)?;
                 std::fs::set_permissions(path, mode)?;
             }
             Some(Kept::Link(to)) => std::os::unix::fs::symlink(to, path)?,

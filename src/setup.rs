@@ -104,7 +104,7 @@ fn add_hooks(path: &Path, exe: &str, agent: &str) -> Result<Done> {
         }
     }
     if done != Done::Same {
-        disk::write(path, serde_json::to_string_pretty(&v)? + "\n").with_context(|| format!("writing {}", path.display()))?;
+        disk::save(path, (serde_json::to_string_pretty(&v)? + "\n").as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(done)
 }
@@ -138,7 +138,7 @@ fn remove_hooks(path: &Path) -> Result<bool> {
         top.remove("hooks");
     }
     if changed {
-        disk::write(path, serde_json::to_string_pretty(&v)? + "\n").with_context(|| format!("writing {}", path.display()))?;
+        disk::save(path, (serde_json::to_string_pretty(&v)? + "\n").as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(changed)
 }

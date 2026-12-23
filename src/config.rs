@@ -23,6 +23,15 @@ pub struct Config {
     pub hooks: Hooks,
     pub checkpoints: Checkpoints,
     pub ide: Ide,
+    pub pr: Pr,
+}
+
+/// `kelp pr`
+#[derive(Deserialize, Default, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pr {
+    /// logins outside the repository whose comments become notes too
+    pub trusted: Vec<String>,
 }
 
 #[derive(Deserialize, Default, Debug, Clone, Copy, PartialEq)]
