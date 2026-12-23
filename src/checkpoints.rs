@@ -1,17 +1,27 @@
 //! Checkpoints: the whole working tree, untracked files included, saved
-//! when a Claude Code prompt starts. Each is a commit on the ref below,
+//! when an agent's prompt starts. Each is a commit on the ref below,
 //! with the one before as its parent, so `git log` of the ref lists them.
 //! The ref is per worktree, and nothing else in git changes: not the
 //! index, the branch or the stash.
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const REF: &str = "refs/worktree/kelp/checkpoints";
 
+/// Git in `dir`. The commits need a name and an address, which a container or
+/// a new machine may not have set; they stay here, so kelp's own will do.
+fn command(dir: &Path) -> std::process::Command {
+    let mut c = crate::git::cmd();
+    c.arg("-C").arg(dir).args(["-c", "core.quotePath=false", "-c", "log.showSignature=false"]);
+    for who in ["AUTHOR", "COMMITTER"] {
+        c.env(format!("GIT_{who}_NAME"), "kelp").env(format!("GIT_{who}_EMAIL"), "kelp@localhost");
+    }
+    c
+}
+
 fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
-    let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(["-c", "core.quotePath=false"]).args(args);
+    let mut c = command(dir);
+    c.args(args);
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -19,17 +29,30 @@ fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    // only the line break: a file name in a list may start or end with a space
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
 }
-
-/// Untracked files larger than this are left out of checkpoints, so a
-/// dataset or build output that is not gitignored does not fill `.git`.
-const MAX_UNTRACKED: u64 = 50 << 20;
 
 /// The working tree of `dir` as a tree object, built in a separate index
 /// so the real one is not touched. That index is kept between calls: its
 /// file stat cache lets `add -A` read only files that changed.
 pub fn snapshot_tree(dir: &Path) -> Result<String> {
+    let gd = PathBuf::from(git(dir, None, &["rev-parse", "--absolute-git-dir"])?);
+    // one at a time: two agents that get a prompt together use the same index
+    let _lock = crate::disk::lock(&gd.join("kelp/checkpoint.lock"));
+    let first = build_tree(dir);
+    if first.is_ok() {
+        return first;
+    }
+    // a hook that was killed leaves git's lock on the index or half an index, and
+    // every checkpoint after it would fail: start over from the real index
+    let index = gd.join("kelp/checkpoint-index");
+    let _ = std::fs::remove_file(index.with_extension("lock"));
+    let _ = std::fs::remove_file(&index);
+    build_tree(dir)
+}
+
+fn build_tree(dir: &Path) -> Result<String> {
     let gd = PathBuf::from(git(dir, None, &["rev-parse", "--absolute-git-dir"])?);
     let tmp = gd.join("kelp/checkpoint-index");
     if !tmp.exists() {
@@ -43,8 +66,10 @@ pub fn snapshot_tree(dir: &Path) -> Result<String> {
     let top = PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
     let untracked = git(&top, None, &["ls-files", "-o", "--exclude-standard", "-z"])?;
     let mut args: Vec<String> = ["add", "-A", "--", ":/"].map(String::from).to_vec();
+    let max = crate::config::get().checkpoints.max_file_mb << 20;
     for f in untracked.split('\0').filter(|f| !f.is_empty()) {
-        if std::fs::metadata(top.join(f)).is_ok_and(|m| m.len() > MAX_UNTRACKED) {
+        // a name that ends in / is a folder with its own repository: git add fails on one without commits
+        if f.ends_with('/') || std::fs::symlink_metadata(top.join(f)).is_ok_and(|m| m.len() > max) {
             args.push(format!(":(top,literal,exclude){f}"));
         }
     }
@@ -82,34 +107,25 @@ pub fn create(dir: &Path, message: &str) -> Result<String> {
     }
     let c = git(dir, None, &args)?;
     git(dir, None, &["update-ref", REF, &c])?;
-    if git(dir, None, &["rev-list", "--count", REF])?.parse::<usize>().unwrap_or(0) > MAX {
-        return trim(dir);
+    // half as many again before the older ones are dropped, so this is not done on every prompt
+    let keep = crate::config::get().checkpoints.keep;
+    if git(dir, None, &["rev-list", "--count", REF])?.parse::<usize>().unwrap_or(0) > keep + keep / 2 {
+        return trim(dir, keep);
     }
     Ok(c)
 }
 
-/// Checkpoints kept, and the count at which older ones are dropped.
-#[cfg(not(test))]
-const KEEP: usize = 200;
-#[cfg(not(test))]
-const MAX: usize = 300;
-// smaller in tests, which create MAX checkpoints
-#[cfg(test)]
-const KEEP: usize = 20;
-#[cfg(test)]
-const MAX: usize = 30;
-
-/// Rebuilds the newest `KEEP` checkpoints as a new chain with the same
+/// Rebuilds the newest `keep` checkpoints as a new chain with the same
 /// trees, messages and dates; git gc then removes the older ones.
 /// Returns the newest checkpoint.
-fn trim(dir: &Path) -> Result<String> {
-    let log = git(dir, None, &["log", "--reverse", &format!("-{KEEP}"), "--format=%T%x09%cI%x09%s", REF])?;
+fn trim(dir: &Path, keep: usize) -> Result<String> {
+    let log = git(dir, None, &["log", "--reverse", &format!("-{keep}"), "--format=%T%x09%cI%x09%s", REF])?;
     let mut parent: Option<String> = None;
     for l in log.lines() {
         let mut p = l.splitn(3, '\t');
         let (Some(tree), Some(date), msg) = (p.next(), p.next(), p.next().unwrap_or("")) else { continue };
-        let mut c = Command::new("git");
-        c.arg("-C").arg(dir).args(["commit-tree", "--no-gpg-sign", tree, "-m", msg]);
+        let mut c = command(dir);
+        c.args(["commit-tree", "--no-gpg-sign", tree, "-m", msg]);
         if let Some(p) = &parent {
             c.args(["-p", p]);
         }
@@ -126,7 +142,8 @@ fn trim(dir: &Path) -> Result<String> {
 
 /// Checkpoints, newest first: (commit, prompt, how long ago).
 pub fn list(dir: &Path) -> Vec<(String, String, String)> {
-    git(dir, None, &["log", "-200", "--format=%H\t%s\t%cr", REF])
+    let keep = format!("-{}", crate::config::get().checkpoints.keep);
+    git(dir, None, &["log", &keep, "--format=%H\t%s\t%cr", REF])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -144,6 +161,7 @@ pub fn restore(dir: &Path, c: &str) -> Result<String> {
     let want: std::collections::HashSet<String> = git(dir, None, &["ls-tree", "-r", "-z", "--name-only", c])?.split('\0').map(String::from).collect();
     // files here now that the checkpoint did not have, untracked ones included
     let tmp = PathBuf::from(git(dir, None, &["rev-parse", "--absolute-git-dir"])?).join("kelp/checkpoint-index");
+    let _lock = crate::disk::lock(&tmp.with_file_name("checkpoint.lock"));
     let now = git(dir, Some(&tmp), &["ls-files", "-z"])?;
     for f in now.split('\0').filter(|f| !f.is_empty() && !want.contains(*f)) {
         let _ = std::fs::remove_file(dir.join(f));
@@ -186,7 +204,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "one\n");
         assert!(!d.join("new.txt").exists());
         // large untracked files are left out, and a restore does not delete them
-        std::fs::write(d.join("big.bin"), vec![0u8; (super::MAX_UNTRACKED + 1) as usize]).unwrap();
+        std::fs::write(d.join("big.bin"), vec![0u8; ((50u64 << 20) + 1) as usize]).unwrap();
         let c3 = super::create(&d, "big").unwrap();
         let names = std::process::Command::new("git").arg("-C").arg(&d).args(["ls-tree", "--name-only", &c3]).output().unwrap();
         assert!(!String::from_utf8_lossy(&names.stdout).contains("big.bin"));
@@ -197,17 +215,42 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&st.stdout), "?? a.txt\n?? big.bin\n");
         // the restore saved the state before it
         assert_eq!(super::list(&d)[0].1, "Your files before the last restore");
-        // past MAX checkpoints, only the newest KEEP stay, in order
-        for i in 0..super::MAX {
+        // past half as many again, only the newest `keep` stay, in order
+        let keep = crate::config::get().checkpoints.keep;
+        let max = keep + keep / 2;
+        for i in 0..max {
             std::fs::write(d.join("a.txt"), format!("{i}\n")).unwrap();
             super::create(&d, &format!("p{i}")).unwrap();
         }
         let l = super::list(&d);
-        let last = super::MAX - 1;
-        assert!((super::KEEP..=super::MAX).contains(&l.len()), "{} kept", l.len());
+        let last = max - 1;
+        assert!((keep..=max).contains(&l.len()), "{} kept", l.len());
         for (i, c) in l.iter().enumerate() {
             assert_eq!(c.1, format!("p{}", last - i));
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_checkpoint_is_saved_after_a_killed_hook_and_beside_a_nested_repository() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("kelp-cp-odd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("inner")).unwrap();
+        sh(&d, &["init", "-q"]);
+        // a repository without commits, which git add refuses, and a name that starts with a space
+        sh(&d.join("inner"), &["init", "-q"]);
+        std::fs::write(d.join(" a.txt"), "one\n").unwrap();
+        let c1 = super::create(&d, "first").unwrap();
+        // killed halfway: git's lock is left, and the index is cut off
+        let index = d.join(".git/kelp/checkpoint-index");
+        std::fs::write(index.with_extension("lock"), "").unwrap();
+        std::fs::write(&index, "DIRC").unwrap();
+        std::fs::write(d.join(" b.txt"), "two\n").unwrap();
+        super::create(&d, "second").unwrap();
+        assert_eq!(super::list(&d).len(), 2);
+        super::restore(&d, &c1).unwrap();
+        assert!(d.join(" a.txt").exists() && !d.join(" b.txt").exists() && d.join("inner/.git").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -47,17 +47,15 @@ fn load(file: &Path) -> Vec<Agent> {
 
 /// Changes the entry of `session`, adding it when it is new.
 fn update(file: &Path, session: &str, change: impl FnOnce(&mut Agent)) {
+    // two sessions can stop at the same moment
+    let _lock = crate::disk::lock(&file.with_extension("lock"));
     let mut all = load(file);
     all.retain(|a| a.session == session || a.prompt_at.max(a.stop_at) + FORGET > now());
     if !all.iter().any(|a| a.session == session) {
         all.push(Agent { session: session.into(), ..Default::default() });
     }
     change(all.iter_mut().find(|a| a.session == session).unwrap());
-    let _ = std::fs::create_dir_all(file.parent().unwrap_or(file));
-    let tmp = file.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::to_string_pretty(&all).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(tmp, file);
-    }
+    let _ = crate::disk::write(file, serde_json::to_string_pretty(&all).unwrap_or_default());
 }
 
 /// The prompt hook: the session works from now on.

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// A file's mode and the object git keeps its text in, as `git update-index`
 /// takes them: "100644 1222ed7…". `GONE` for a removed file.
@@ -33,7 +33,7 @@ pub struct Read {
 }
 
 fn run(root: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<String> {
-    let mut c = Command::new("git");
+    let mut c = crate::git::cmd();
     c.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
@@ -69,11 +69,7 @@ impl Read {
     }
 
     fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(self.file.parent().unwrap_or(&self.file))?;
-        let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string(&self.all)?)?;
-        std::fs::rename(tmp, &self.file)?;
-        Ok(())
+        Ok(crate::disk::write(&self.file, serde_json::to_string(&self.all)?)?)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -176,7 +172,14 @@ impl Read {
         let ids: String = self.all.values().filter_map(|e| Some(format!("{}\n", e.read.split_once(' ')?.1))).collect();
         let known = git(&["cat-file", "--batch-check=%(objectname)"], ids.as_bytes())?;
         let known: HashSet<&str> = known.lines().filter(|l| !l.ends_with(" missing")).collect();
-        let list: String = self.all.iter().filter(|(_, e)| e.read == GONE || e.read.split_once(' ').is_some_and(|(_, id)| known.contains(id))).map(|(p, e)| format!("{}\t{p}\0", e.read)).collect();
+        // in a repository with SHA-256 ids, git wants the zeros of a removed file at that length
+        let gone = format!("0 {}", "0".repeat(now.len()));
+        let list: String = self
+            .all
+            .iter()
+            .filter(|(_, e)| e.read == GONE || e.read.split_once(' ').is_some_and(|(_, id)| known.contains(id)))
+            .map(|(p, e)| format!("{}\t{p}\0", if e.read == GONE { &gone } else { &e.read }))
+            .collect();
         git(&["update-index", "--add", "--replace", "-z", "--index-info"], list.as_bytes())?;
         Ok([git(&["write-tree"], b"")?, now])
     }

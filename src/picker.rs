@@ -320,7 +320,7 @@ impl Picker {
             let n = it.label.chars().count();
             let keep = if n > room { room.saturating_sub(1) } else { n };
             for (ci, ch) in it.label.chars().take(keep).enumerate() {
-                let hs = if hits.contains(&(ci as u32)) { st.patch(style::focus()).fg(style::MOD) } else { st };
+                let hs = if hits.contains(&(ci as u32)) { st.patch(style::focus()).fg(style::changed()) } else { st };
                 spans.push(Span::styled(ch.to_string(), hs));
             }
             if keep < n {

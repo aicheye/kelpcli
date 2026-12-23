@@ -79,7 +79,7 @@ fn find_line(lines: &[&str], line: u32, anchor: &[String]) -> Option<u32> {
 
 /// The git dir of the repo at `dir`, e.g. /repo/.git
 pub fn git_dir(dir: &Path) -> Result<PathBuf> {
-    let out = std::process::Command::new("git")
+    let out = crate::git::cmd()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -108,7 +108,7 @@ impl Store {
             let _ = std::fs::rename(gd.join("cuvie"), gd.join("kelp"));
         }
         let path = gd.join("kelp/notes.json");
-        let top = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output()?;
+        let top = crate::git::cmd().arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output()?;
         let root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
         let mut s = Store { path, notes: vec![], mtime: None, root };
         s.reload()?;
@@ -129,7 +129,9 @@ impl Store {
         self.mtime = mtime(&self.path);
         self.notes = match std::fs::read_to_string(&self.path) {
             Ok(t) => serde_json::from_str(&t).with_context(|| format!("reading {}", self.path.display()))?,
-            Err(_) => vec![],
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            // taking these for no notes would write over them
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
         };
         self.mark_stale();
         Ok(())
@@ -164,14 +166,17 @@ impl Store {
         Ok(true)
     }
 
+    /// Held while the notes are read, changed and written: an agent's reply that
+    /// comes in between from another process would be lost.
+    fn lock(&self) -> Option<std::fs::File> {
+        if self.path.as_os_str().is_empty() { None } else { crate::disk::lock(&self.path.with_extension("lock")) }
+    }
+
     fn save(&mut self) -> Result<()> {
         if self.path.as_os_str().is_empty() {
             bail!("Notes need a git repository");
         }
-        std::fs::create_dir_all(self.path.parent().unwrap())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&self.notes)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        crate::disk::write(&self.path, serde_json::to_string_pretty(&self.notes)?)?;
         self.mtime = mtime(&self.path);
         Ok(())
     }
@@ -179,6 +184,13 @@ impl Store {
     /// Moves notes on the new side to where their line is now, after edits
     /// above it, and saves when any changed. Returns whether any did.
     pub fn follow_lines(&mut self) -> Result<bool> {
+        // what this window has may be older than the file, and it is written below
+        self.refresh()?;
+        if self.notes.is_empty() {
+            return Ok(false);
+        }
+        let _lock = self.lock();
+        self.refresh()?;
         let mut files: std::collections::HashMap<String, Option<String>> = Default::default();
         let mut moved = false;
         for n in &mut self.notes {
@@ -210,6 +222,7 @@ impl Store {
 
     /// Adds a note; the new id is one more than the highest so far.
     pub fn add(&mut self, mut note: Note) -> Result<String> {
+        let _lock = self.lock();
         self.reload()?;
         if note.side == "new" && note.anchor.is_empty()
             && let Some(text) = read(&self.root.join(&note.file)) {
@@ -233,6 +246,7 @@ impl Store {
     /// Adds each of `notes` whose `source` no note has yet; a note that has it
     /// gets the new text. Returns how many were added and how many changed.
     pub fn import(&mut self, notes: Vec<Note>) -> Result<(usize, usize)> {
+        let _lock = self.lock();
         self.reload()?;
         let (mut added, mut changed) = (0, 0);
         for mut n in notes {
@@ -260,6 +274,7 @@ impl Store {
     /// Removes a note and, for the first note of a thread, its replies.
     /// Returns what it removed, for undo.
     pub fn remove(&mut self, id: &str) -> Result<Vec<Note>> {
+        let _lock = self.lock();
         self.reload()?;
         let (gone, kept) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.id == id || n.parent.as_deref() == Some(id));
         self.notes = kept;
@@ -267,13 +282,14 @@ impl Store {
         Ok(gone)
     }
 
-    /// Puts removed notes back, with the ids they had.
     fn next_id(&self) -> String {
         let last = self.notes.iter().filter_map(|n| n.id.trim_start_matches('n').parse::<u32>().ok()).max().unwrap_or(0);
         format!("n{}", last + 1)
     }
 
+    /// Puts removed notes back, with the ids they had.
     pub fn restore(&mut self, notes: Vec<Note>) -> Result<()> {
+        let _lock = self.lock();
         self.reload()?;
         // an id given to another note since the delete: the note returns under a new id, with its replies
         let mut renamed: Vec<(String, String)> = vec![];

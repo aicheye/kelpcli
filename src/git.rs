@@ -40,6 +40,8 @@ pub struct File {
     pub added: usize,
     pub removed: usize,
     pub binary: bool,
+    /// untracked and too large to read here
+    pub large: bool,
     pub section: Section,
     /// the lines from `diff --git` to the first hunk, for building a patch
     pub head: Vec<String>,
@@ -191,9 +193,9 @@ pub type Hits = Vec<(String, usize, String)>;
 pub fn search(dir: &std::path::Path, text: &str, repo: bool, limit: usize) -> Result<(Hits, bool)> {
     use std::io::{BufRead, Read};
     // git grep also reads untracked files and leaves out ignored ones
-    let mut cmd = Command::new(if repo { "git" } else { "grep" });
+    let mut cmd = if repo { cmd() } else { Command::new("grep") };
     if repo {
-        cmd.args(["grep", "-n", "-I", "--untracked", "--no-color", "-z", "-F"]);
+        cmd.args(["-c", "grep.column=false", "-c", "grep.fullName=false", "grep", "-n", "-I", "--untracked", "--no-color", "-z", "-F"]);
     } else {
         cmd.args(["-rnIsF", "--null", "--exclude-dir=.git"]);
     }
@@ -237,8 +239,9 @@ pub fn search(dir: &std::path::Path, text: &str, repo: bool, limit: usize) -> Re
 
 /// Runs `git apply` with `patch` on stdin.
 pub fn apply(patch: &str, args: &[&str]) -> Result<()> {
-    let mut child = Command::new("git")
-        .arg("apply")
+    let mut child = cmd()
+        // the user's settings may refuse a patch over its spaces, or change them
+        .args(["-c", "apply.whitespace=nowarn", "-c", "apply.ignoreWhitespace=no", "apply"])
         .args(args)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,8 +301,29 @@ fn latin(t: &str) -> String {
     t.chars().map(|c| if HELD.contains(&c) { (c as u32 - 0xF700) as u8 as char } else { c }).collect()
 }
 
+/// Every git process kelp starts. Its messages are read here, so they must be
+/// in English whatever the user's language is: `LANGUAGE` picks that and,
+/// unlike `LC_ALL`, leaves the character set alone.
+pub fn cmd() -> Command {
+    let mut c = Command::new("git");
+    c.env("LANGUAGE", "en");
+    c
+}
+
 /// Git prints names with accents as octal escapes in quotes unless told not to.
 const QUOTE: [&str; 2] = ["-c", "core.quotePath=false"];
+
+/// Git reads the path `[id].tsx` as a pattern that also names `i.tsx`. Paths from
+/// kelp are names of files, so with a `--` in `args` this turns patterns off.
+fn literal(args: &[&str]) -> &'static [&'static str] {
+    if args.contains(&"--") { &["--literal-pathspecs"] } else { &[] }
+}
+
+/// Settings of the user that change output kelp reads.
+const READ: [&str; 6] = ["-c", "color.ui=false", "-c", "column.ui=never", "-c", "log.showSignature=false"];
+
+/// The arguments given to `kelp diff`. Its paths may be patterns.
+pub static TYPED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
 /// Undoes git's C-style quoting of a path: "a\tb" or "caf\303\251".
 fn unquote(s: &str) -> String {
@@ -368,7 +392,7 @@ pub fn message(stderr: &[u8], args: &[&str]) -> String {
 
 /// Runs git for its effect and fails with git's message.
 pub fn run(args: &[&str]) -> Result<()> {
-    let out = Command::new("git").args(QUOTE).args(args).output().context("running git")?;
+    let out = cmd().args(literal(args)).args(QUOTE).args(args).output().context("running git")?;
     if !out.status.success() {
         bail!("{}", message(&out.stderr, args));
     }
@@ -380,7 +404,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 pub fn git(args: &[&str]) -> Result<String> {
     // reading must never take the index lock, or a git command the user
     // runs at the same time fails with "index.lock: File exists"
-    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(QUOTE).args(args).output().context("running git")?;
+    let out = cmd().env("GIT_OPTIONAL_LOCKS", "0").args(literal(args)).args(QUOTE).args(READ).args(args).output().context("running git")?;
     if !out.status.success() && out.stdout.is_empty() {
         bail!("{}", message(&out.stderr, args));
     }
@@ -389,7 +413,9 @@ pub fn git(args: &[&str]) -> Result<String> {
 
 /// `git` for a diff: bytes that are not UTF-8 are kept (see `text`).
 fn diff(args: &[&str]) -> Result<String> {
-    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(QUOTE).args(args).output().context("running git")?;
+    let typed = TYPED.get().is_some_and(|t| args.iter().skip(args.len().saturating_sub(t.len())).eq(t.iter()));
+    let plain = if typed { &[] } else { literal(args) };
+    let out = cmd().env("GIT_OPTIONAL_LOCKS", "0").args(plain).args(QUOTE).args(READ).args(args).output().context("running git")?;
     if !out.status.success() && out.stdout.is_empty() {
         bail!("{}", message(&out.stderr, args));
     }
@@ -398,14 +424,17 @@ fn diff(args: &[&str]) -> Result<String> {
 
 /// The lines of the object `id`, as a diff shows them.
 pub fn blob(id: &str) -> Result<Vec<String>> {
-    let out = Command::new("git").args(["cat-file", "blob", id]).output().context("running git")?;
+    let out = cmd().args(["cat-file", "blob", id]).output().context("running git")?;
     if !out.status.success() {
         bail!("{}", message(&out.stderr, &["cat-file"]));
     }
     Ok(text(&out.stdout).split_terminator('\n').map(|l| latin(l.strip_suffix('\r').unwrap_or(l))).collect())
 }
 
-const DIFF: [&str; 4] = ["diff", "--no-color", "--no-ext-diff", "-U3"];
+/// The user's `diff.*` settings can change each of these, and patches are built
+/// from the output: with a textconv it is not even the text of the file.
+const DIFF: [&str; 11] =
+    ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--inter-hunk-context=0", "-M", "-U3"];
 
 /// Whether diffs leave out changes that are only spaces or tabs (`git diff -w`).
 pub static HIDE_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -447,10 +476,10 @@ pub fn load(args: &[String]) -> Result<Vec<File>> {
         // a stash keeps untracked files in a third parent, which the diff above leaves out
         if let [_, stash] = args
             && stash.starts_with("stash@")
-            && let (Ok(_), Ok(empty)) = (run(&["rev-parse", "--verify", "-q", &format!("{stash}^3")]), git(&["hash-object", "-t", "tree", "/dev/null"]))
+            && run(&["rev-parse", "--verify", "-q", &format!("{stash}^3")]).is_ok()
         {
-            let third = format!("{stash}^3");
-            files.extend(read(&[empty.trim(), third.as_str()], Section::Commit)?);
+            let (empty, third) = (empty_tree(), format!("{stash}^3"));
+            files.extend(read(&[empty.as_str(), third.as_str()], Section::Commit)?);
         }
         return Ok(files);
     }
@@ -479,10 +508,26 @@ pub fn load(args: &[String]) -> Result<Vec<File>> {
 /// An untracked file as a diff that adds every line. Built here rather
 /// than with `git diff --no-index`, which costs a process per file.
 fn untracked(path: &str) -> File {
-    untracked_from(path, std::fs::read(path).unwrap_or_default())
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(m) = std::fs::symlink_metadata(path) else { return untracked_from(path, "100644", vec![]) };
+    if m.is_symlink() {
+        // git keeps where a link points as its text; what is there may be a device or another folder
+        let to = std::fs::read_link(path).unwrap_or_default();
+        return untracked_from(path, "120000", to.into_os_string().into_encoded_bytes());
+    }
+    let mode = if m.permissions().mode() & 0o111 != 0 { "100755" } else { "100644" };
+    if m.is_file() && m.len() > MAX_SHOWN {
+        return File { large: true, ..untracked_from(path, mode, vec![]) };
+    }
+    let bytes = if m.is_file() { std::fs::read(path).unwrap_or_default() } else { vec![] };
+    untracked_from(path, mode, bytes)
 }
 
-fn untracked_from(path: &str, bytes: Vec<u8>) -> File {
+/// An untracked file over this many bytes is listed without its text: a log or
+/// a dataset would be read whole on every reload.
+const MAX_SHOWN: u64 = 20 << 20;
+
+fn untracked_from(path: &str, mode: &str, bytes: Vec<u8>) -> File {
     let mut f = File {
         path: path.to_string(),
         status: '?',
@@ -491,10 +536,11 @@ fn untracked_from(path: &str, bytes: Vec<u8>) -> File {
         removed: 0,
         // git's test: a NUL in the first 8000 bytes
         binary: bytes[..bytes.len().min(8000)].contains(&0),
+        large: false,
         section: Section::Changes,
         head: vec![
             format!("diff --git a/{path} b/{path}"),
-            "new file mode 100644".into(),
+            format!("new file mode {mode}"),
             "--- /dev/null".into(),
             format!("+++ b/{path}"),
         ],
@@ -513,6 +559,9 @@ fn untracked_from(path: &str, bytes: Vec<u8>) -> File {
     let header = format!("@@ -0,0 +1,{} @@", lines.len());
     let mut raw = vec![header.clone()];
     raw.extend(body.split('\n').map(|l| format!("+{l}")));
+    if !text.ends_with('\n') {
+        raw.push("\\ No newline at end of file".into());
+    }
     f.added = lines.len();
     f.hunks.push(Hunk { header, lines, raw });
     f
@@ -609,6 +658,7 @@ pub fn parse(text: &str, section: Section) -> Vec<File> {
                 added: 0,
                 removed: 0,
                 binary: false,
+                large: false,
                 section,
                 head: vec![raw.to_string()],
             });
@@ -647,11 +697,31 @@ pub fn commit_args(c: &str) -> Vec<String> {
     if git(&["rev-parse", "-q", "--verify", &format!("{c}^")]).is_ok_and(|s| !s.is_empty()) {
         vec![format!("{c}^!")]
     } else {
-        vec![EMPTY_TREE.into(), c.into()]
+        vec![empty_tree(), c.into()]
     }
 }
 
-pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// The id of the tree without files, in a repository with SHA-1 and with SHA-256 ids.
+const EMPTY_TREES: [&str; 2] = ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"];
+
+pub fn empty_tree() -> String {
+    git(&["hash-object", "-t", "tree", "/dev/null"]).map_or(EMPTY_TREES[0].into(), |s| s.trim().to_string())
+}
+
+pub fn is_empty_tree(id: &str) -> bool {
+    EMPTY_TREES.contains(&id)
+}
+
+/// The remote to publish a branch to: `remote.pushDefault`, else origin,
+/// else the first there is.
+pub fn publish_remote() -> String {
+    let set = git(&["config", "remote.pushDefault"]).unwrap_or_default();
+    if !set.trim().is_empty() {
+        return set.trim().to_string();
+    }
+    let all = git(&["remote"]).unwrap_or_default();
+    all.lines().find(|r| *r == "origin").or(all.lines().next()).unwrap_or("origin").to_string()
+}
 
 /// Branch, upstream counts and any merge or rebase in progress.
 #[derive(Default)]
@@ -982,7 +1052,7 @@ mod tests {
         assert_eq!(git_in(&d, &["show", ":a.txt"], None), "1\n2\n3\n4\n5\n");
         // a new file: stage two of its three lines
         std::fs::write(d.join("n.txt"), "x\ny\nz\n").unwrap();
-        let f = super::untracked_from("n.txt", b"x\ny\nz\n".to_vec());
+        let f = super::untracked_from("n.txt", "100644", b"x\ny\nz\n".to_vec());
         git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["x", "z"]), false)));
         assert_eq!(git_in(&d, &["show", ":n.txt"], None), "x\nz\n");
         // unstage one line of the file that is new in the index
@@ -991,7 +1061,7 @@ mod tests {
         assert_eq!(git_in(&d, &["show", ":n.txt"], None), "x\n");
         // an untracked file: discard one of its lines in the working tree
         std::fs::write(d.join("u.txt"), "p\nq\nr\n").unwrap();
-        let f = super::untracked_from("u.txt", b"p\nq\nr\n".to_vec());
+        let f = super::untracked_from("u.txt", "100644", b"p\nq\nr\n".to_vec());
         git_in(&d, &["apply", "-R"], Some(&f.patch_lines(&pick(&f, &["q"]), true)));
         assert_eq!(std::fs::read_to_string(d.join("u.txt")).unwrap(), "p\nr\n");
         // a file with CRLF line endings: stage one changed line and one line of a new file
@@ -1005,7 +1075,7 @@ mod tests {
         git_in(&d, &["apply", "--cached", "-R"], Some(&f.patch(0, true)));
         git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["two", "TWO"]), false)));
         assert_eq!(git_in(&d, &["show", ":w.txt"], None), "one\r\nTWO\r\nthree\r\n");
-        let f = super::untracked_from("v.txt", b"x\r\ny\r\n".to_vec());
+        let f = super::untracked_from("v.txt", "100644", b"x\r\ny\r\n".to_vec());
         std::fs::write(d.join("v.txt"), "x\r\ny\r\n").unwrap();
         git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["y"]), false)));
         assert_eq!(git_in(&d, &["show", ":v.txt"], None), "y\r\n");
@@ -1058,7 +1128,7 @@ mod tests {
         assert_eq!(f.hunks[0].lines[1].text, "naïve");
         git_in(&d, &["apply", "--cached"], Some(&f.patch_lines(&pick(&f, &["naïve"]), false)));
         assert_eq!(super::bytes(&git_in(&d, &["show", ":l.txt"], None)), b"caf\xe9\nna\xefve\n");
-        let f = super::untracked_from("u2.txt", b"new caf\xe9\n".to_vec());
+        let f = super::untracked_from("u2.txt", "100644", b"new caf\xe9\n".to_vec());
         git_in(&d, &["apply", "--cached"], Some(&f.patch(0, false)));
         assert_eq!(super::bytes(&git_in(&d, &["show", ":u2.txt"], None)), b"new caf\xe9\n");
         // search: tracked and untracked files, any case unless the text has a capital

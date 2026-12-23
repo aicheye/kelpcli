@@ -304,7 +304,7 @@ impl App {
         // what the box does and its key, longest wording first; bold when there is something to do
         let (labels, key, st): (Vec<String>, &str, Style) = match (self.args.is_empty(), staged) {
             (false, _) => (vec!["Back to working tree".into(), "Working tree".into(), "← Tree".into()], "alt+home", bold),
-            (true, _) if self.state.conflicts > 0 => (vec!["Fix the conflicts first".into(), "Fix conflicts".into()], "", bold.fg(style::DEL)),
+            (true, _) if self.state.conflicts > 0 => (vec!["Fix the conflicts first".into(), "Fix conflicts".into()], "", bold.fg(style::del())),
             (true, _) if self.state.op.is_some() => (vec![format!("Continue {}", self.state.op.unwrap_or_default().to_lowercase()), "Continue".into()], "C", bold),
             (true, 0) if self.state.changed > 0 => (vec!["Commit all changes".into(), "Commit all".into()], "C", bold),
             (true, 0) => (vec!["Nothing to commit".into(), "No changes".into()], "", style::chrome()),
@@ -355,7 +355,7 @@ impl App {
             let r = Rect { y: list.y + (y - self.git_scroll) as u16, height: 1, ..list };
             let cursor = focused && y == self.git_sel;
             // one filled row: the cursor with the keys here, else what the diff shows
-            let fill = |here: bool| if cursor { style::selected() } else if here && !focused { Style::new().bg(style::SEL) } else { Style::new() };
+            let fill = |here: bool| if cursor { style::selected() } else if here && !focused { Style::new().bg(style::sel()) } else { Style::new() };
             let indent = || Span::raw("  ");
             // the row's text on the left, cut to leave room for what is on the right
             let draw = |buf: &mut Buffer, st: Style, left: Vec<Span>, right: Vec<Span>| {
@@ -370,10 +370,10 @@ impl App {
                 GitRow::Heading(t, n) => {
                     // the colours of the section rules in the diff and of the counts in the status bar
                     let color = match *t {
-                        "Changes" | "Not pushed" => bold.fg(style::MOD),
-                        "To pull" => bold.fg(style::REMOTE),
-                        "Conflicts" => bold.fg(style::DEL),
-                        "Stashes" => bold.fg(style::STASH),
+                        "Changes" | "Not pushed" => bold.fg(style::changed()),
+                        "To pull" => bold.fg(style::remote()),
+                        "Conflicts" => bold.fg(style::del()),
+                        "Stashes" => bold.fg(style::stash()),
                         _ => bold,
                     };
                     // older ones are read when the list is scrolled to its end
@@ -434,10 +434,10 @@ impl App {
                         counts.push(Span::styled("binary", style::chrome()));
                     }
                     if file.added > 0 {
-                        counts.push(Span::styled(format!("+{}", file.added), tint(style::ADD)));
+                        counts.push(Span::styled(format!("+{}", file.added), tint(style::add())));
                     }
                     if file.removed > 0 {
-                        counts.push(Span::styled(format!(" −{}", file.removed), tint(style::DEL)));
+                        counts.push(Span::styled(format!(" −{}", file.removed), tint(style::del())));
                     }
                     // a button to stage or unstage, on the row the keys or the mouse are on.
                     // It is a word: + and − on this row are the lines added and removed
@@ -475,7 +475,7 @@ impl App {
                     let stash = &self.stashes[*i];
                     let here = shown_stash.as_deref() == Some(stash.hash.as_str());
                     let st = fill(here);
-                    let left = vec![indent(), Span::styled("≡ ", Style::new().fg(style::STASH)), Span::styled(stash.name.clone(), st)];
+                    let left = vec![indent(), Span::styled("≡ ", Style::new().fg(style::stash())), Span::styled(stash.name.clone(), st)];
                     draw(buf, st, left, vec![Span::styled(format!("{}  ", git::age(stash.time)), style::chrome())]);
                 }
                 GitRow::Commit(i) => {
@@ -485,21 +485,21 @@ impl App {
                     let st = fill(here);
                     // the arrows and colours of the Push and Pull buttons: ↑ is a commit to push, ↓ one to pull
                     let dot = match (c.hash.is_empty(), c.unpushed, c.incoming) {
-                        (true, ..) => Span::styled("◌ ", Style::new().fg(style::MOD)),
-                        (_, true, _) => Span::styled("↑ ", Style::new().fg(style::MOD)),
-                        (_, _, true) => Span::styled("↓ ", Style::new().fg(style::REMOTE)),
+                        (true, ..) => Span::styled("◌ ", Style::new().fg(style::changed())),
+                        (_, true, _) => Span::styled("↑ ", Style::new().fg(style::changed())),
+                        (_, _, true) => Span::styled("↓ ", Style::new().fg(style::remote())),
                         _ => Span::styled("○ ", style::chrome()),
                     };
                     let (scope, rest) = c.subject.split_at(scope_len(&c.subject));
-                    let left = vec![indent(), dot, Span::styled(scope.to_string(), Style::new().fg(style::REMOTE)), Span::styled(rest.to_string(), st)];
+                    let left = vec![indent(), dot, Span::styled(scope.to_string(), Style::new().fg(style::remote())), Span::styled(rest.to_string(), st)];
                     // in a file's history: the lines each commit added and removed, when there is room
                     let mut right = vec![];
                     if self.file_log.is_some() && r.width >= 34 {
                         if c.added > 0 {
-                            right.push(Span::styled(format!("+{}", c.added), Style::new().fg(style::ADD)));
+                            right.push(Span::styled(format!("+{}", c.added), Style::new().fg(style::add())));
                         }
                         if c.removed > 0 {
-                            right.push(Span::styled(format!(" −{}", c.removed), Style::new().fg(style::DEL)));
+                            right.push(Span::styled(format!(" −{}", c.removed), Style::new().fg(style::del())));
                         }
                         right.push(Span::raw(" "));
                     }
@@ -536,8 +536,8 @@ impl App {
         };
         let (push, pull) = labels(true);
         let (push, pull) = if push.chars().count() + pull.chars().count() + 3 <= footer.width as usize { (push, pull) } else { labels(false) };
-        let push_st = if self.state.ahead > 0 || !self.state.upstream { bold.fg(style::MOD) } else { style::chrome() };
-        let pull_st = if self.state.behind > 0 { bold.fg(style::REMOTE) } else { style::chrome() };
+        let push_st = if self.state.ahead > 0 || !self.state.upstream { bold.fg(style::changed()) } else { style::chrome() };
+        let pull_st = if self.state.behind > 0 { bold.fg(style::remote()) } else { style::chrome() };
         self.push_button = Rect { x: footer.x + 1, width: push.chars().count() as u16, ..footer };
         self.pull_button = Rect { x: footer.x + 3 + push.chars().count() as u16, width: pull.chars().count() as u16, ..footer };
         Line::from(vec![Span::raw(" "), Span::styled(push, push_st), Span::raw("  "), Span::styled(pull, pull_st)]).render(footer, buf);

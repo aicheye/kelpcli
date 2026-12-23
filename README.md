@@ -5,16 +5,23 @@ coding agent (Claude Code, Codex, opencode or t3code).
 
 ## Install
 
+Kelp runs on Linux and macOS. It needs git 2.31 or newer, and Rust 1.90 or
+newer to build.
+
 ```sh
-cargo install --path .
+cargo install --locked --git https://github.com/aicheye/kelpcli
 kelp setup
 ```
+
+Some features use other programs when they are there: `gh` for review
+comments, and `pdftoppm`, `ffmpeg`, `rsvg-convert`, `unzip`, `tar` and `7z`
+for previews.
 
 `kelp setup` adds kelp's hooks to each agent it finds:
 
 | Agent | Where the hooks go |
 |---|---|
-| Claude Code | `~/.claude/settings.json` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude`) |
 | Codex | `$CODEX_HOME/hooks.json` (default `~/.codex`); run `/hooks` in Codex once to trust them |
 | opencode | `~/.config/opencode/plugins/kelp.js` |
 | t3code | uses the Claude Code and Codex hooks |
@@ -22,6 +29,42 @@ kelp setup
 Running it again changes nothing, unless the hooks call another kelp binary:
 then they are pointed at this one. Name agents to install only those:
 `kelp setup codex`. `kelp setup --remove` takes the hooks out again.
+
+Another agent works too if it can run a command when a prompt is sent and
+when it stops. Have it run `kelp hook prompt --agent <name>` and `kelp hook
+stop --agent <name>` with this JSON on stdin:
+
+```json
+{"session_id": "any id", "cwd": "/path/in/the/repository", "prompt": "the prompt"}
+```
+
+What `prompt` prints belongs in the agent's context. `stop` prints nothing, or
+`{"decision": "block", "reason": "..."}` when the agent should go on with
+`reason` as its next prompt.
+
+## Settings
+
+```sh
+kelp config init   # writes ~/.config/kelp/config.toml, with every setting in it
+kelp config        # checks the file
+```
+
+The file sets colours, keys, what the hooks do, how many checkpoints are kept
+and whether kelp offers itself to Claude Code's `/ide`. `$KELP_CONFIG` names
+another file. A file with a mistake is not used: kelp says what is wrong and
+runs with the defaults.
+
+```toml
+[keys]
+"ctrl+t" = "ctrl+p"    # ctrl+t opens the list of commands too
+
+[theme]
+background = "light"
+added = "#1a7f37"
+
+[hooks]
+checkpoints = false
+```
 
 ## Use
 
@@ -159,7 +202,7 @@ every agent.
   "Your files before the last restore". Kelp stores them under
   `refs/worktree/kelp/checkpoints` and doesn't touch your index, branch or
   stash. Untracked files over 50 MB are left out, and only the newest 200
-  checkpoints are kept.
+  checkpoints are kept; both numbers are settings.
 - **Notes.** Add a note on a line with `c`. Your next prompt includes it, and
   the agent replies with `kelp note reply`. If the agent tries to stop without
   replying, the stop hook asks it once to reply. Notes move with their line
@@ -189,5 +232,22 @@ folder):
 - `kelp/checkpoint-index`: the index used to build checkpoints
 - `kelp/agents.json`: which agent sessions are working
 
-Pane sizes and the list of opened folders are in `~/.local/state/kelp`
-(or `$XDG_STATE_HOME/kelp`).
+Pane sizes, the list of opened folders and what each agent session has seen
+are in `~/.local/state/kelp` (or `$XDG_STATE_HOME/kelp`).
+
+## Limits
+
+- On macOS, `ctrl+z` cannot bring a file back from the trash: use Put Back in
+  Finder.
+- An untracked file over 20 MB is listed without its text.
+- `kelp pr` reads the first 100 review threads of a pull request.
+
+## Development
+
+```sh
+cargo test                                  # runs the window in a pseudo-terminal too
+cargo clippy --all-targets -- -D warnings
+```
+
+A tag such as `v0.1.0` that matches the version in `Cargo.toml` builds the
+binaries and makes a draft release on GitHub.

@@ -1,0 +1,263 @@
+//! The window itself, in a pseudo-terminal: keys go in, and the screen and
+//! the repository are checked.
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Window {
+    dir: PathBuf,
+    screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
+    keys: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Box<dyn Child + Send + Sync>,
+    _pty: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A home folder with a repository `repo` in it.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kelp-window-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("repo")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(dir.join(".gitconfig"), "[user]\nname = t\nemail = t@t\n[init]\ndefaultBranch = main\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    dir
+}
+
+fn git(home: &std::path::Path, args: &[&str]) -> String {
+    let o = Command::new("git").current_dir(home.join("repo")).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1").args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn write(home: &std::path::Path, name: &str, body: &str) {
+    std::fs::write(home.join("repo").join(name), body).unwrap();
+}
+
+fn commit(home: &std::path::Path) {
+    git(home, &["add", "-A"]);
+    git(home, &["commit", "-q", "-m", "first"]);
+}
+
+impl Window {
+    fn open(dir: PathBuf, args: &[&str], env: &[(&str, &str)]) -> Window {
+        Self::open_in(dir, "repo", args, env)
+    }
+
+    fn open_in(dir: PathBuf, from: &str, args: &[&str], env: &[(&str, &str)]) -> Window {
+        let pty = native_pty_system().openpty(PtySize { rows: 36, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut c = CommandBuilder::new(env!("CARGO_BIN_EXE_kelp"));
+        c.env_clear();
+        c.args(args);
+        c.cwd(dir.join(from));
+        for (k, v) in [("PATH", std::env::var("PATH").unwrap().as_str()), ("HOME", dir.to_str().unwrap()), ("TERM", "xterm-256color"), ("GIT_CONFIG_NOSYSTEM", "1")].iter().chain(env) {
+            c.env(k, v);
+        }
+        let child = pty.slave.spawn_command(c).unwrap();
+        drop(pty.slave);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(36.try_into().unwrap(), 120.try_into().unwrap(), 0)));
+        let raw = Arc::new(Mutex::new(vec![]));
+        let keys = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
+        let mut out = pty.master.try_clone_reader().unwrap();
+        let (s, r, k) = (screen.clone(), raw.clone(), keys.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                s.lock().unwrap().process(&buf[..n]);
+                r.lock().unwrap().extend_from_slice(&buf[..n]);
+                // kelp asks what the terminal is and waits for an answer: a plain one
+                if buf[..n].windows(3).any(|w| w == b"\x1b[c") {
+                    let _ = k.lock().unwrap().write_all(b"\x1b[?62c");
+                }
+            }
+        });
+        Window { dir, screen, raw, keys, child, _pty: pty.master }
+    }
+
+    fn text(&self) -> String {
+        self.screen.lock().unwrap().screen().contents()
+    }
+
+    fn wait(&self, what: &str, ok: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !ok(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {what}. The screen:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn see(&self, text: &str) {
+        self.wait(text, |w| w.text().contains(text));
+    }
+
+    fn press(&self, keys: &str) {
+        self.keys.lock().unwrap().write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Quits and checks that the terminal is left as it was.
+    fn quit(&mut self) {
+        self.press("q");
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "still open:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status:?}");
+        self.wait("end of the mouse reports", |w| w.raw.lock().unwrap().windows(8).any(|b| b == b"\x1b[?1000l"));
+        let locks = std::fs::read_dir(self.dir.join(".claude/ide")).map_or(0, |d| d.count());
+        assert_eq!(locks, 0, "the lock file is still there");
+    }
+}
+
+#[test]
+fn stages_a_hunk_undoes_it_and_quits() {
+    let d = scratch("stage");
+    write(&d, "a.txt", "one\ntwo\n");
+    commit(&d);
+    write(&d, "a.txt", "one\nTWO here\n");
+    let mut w = Window::open(d, &[], &[]);
+    w.see("TWO here");
+    w.press("s");
+    w.wait("staged file", |w| git(&w.dir, &["diff", "--cached", "--name-only"]) == "a.txt\n");
+    // the bytes 26 are ctrl+z
+    w.press("\u{1a}");
+    w.wait("undo", |w| git(&w.dir, &["diff", "--cached", "--name-only"]).is_empty());
+    w.quit();
+}
+
+#[test]
+fn the_users_git_settings_do_not_break_the_diff() {
+    let d = scratch("settings");
+    for (k, v) in [
+        ("diff.noprefix", "true"),
+        ("diff.external", "false"),
+        ("diff.relative", "true"),
+        ("diff.renames", "false"),
+        ("diff.up.textconv", "tr a-z A-Z <"),
+        ("color.ui", "always"),
+        ("column.ui", "always"),
+        ("log.showSignature", "true"),
+        ("apply.whitespace", "error-all"),
+    ] {
+        git(&d, &["config", k, v]);
+    }
+    write(&d, ".gitattributes", "*.txt diff=up\n");
+    write(&d, "a.txt", "one\ntwo\n");
+    commit(&d);
+    write(&d, "a.txt", "one\nspaces after  \n");
+    let mut w = Window::open(d, &[], &[]);
+    w.see("spaces after");
+    w.see("first");
+    w.press("s");
+    w.wait("staged line", |w| git(&w.dir, &["show", ":a.txt"]) == "one\nspaces after  \n");
+    w.quit();
+}
+
+#[test]
+fn staging_one_file_leaves_a_file_its_name_matches() {
+    let d = scratch("pattern");
+    write(&d, "[id].txt", "one\n");
+    write(&d, "i.txt", "one\n");
+    commit(&d);
+    write(&d, "[id].txt", "changed\n");
+    write(&d, "i.txt", "mine\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("mine");
+    // g goes to the top, which is the first file; a stages all of it
+    w.press("ga");
+    w.wait("staged file", |w| !git(&w.dir, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(git(&w.dir, &["diff", "--cached", "--name-only"]), "[id].txt\n");
+    w.quit();
+}
+
+#[test]
+fn a_link_to_a_device_does_not_hang() {
+    let d = scratch("device");
+    std::os::unix::fs::symlink("/dev/zero", d.join("repo/zero")).unwrap();
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("/dev/zero");
+    w.quit();
+}
+
+#[test]
+fn a_repository_with_sha256_ids_opens() {
+    let d = scratch("sha256");
+    std::fs::remove_dir_all(d.join("repo/.git")).unwrap();
+    git(&d, &["init", "-q", "--object-format=sha256"]);
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("first");
+    // the newest commit has no parent: it is compared with the empty tree
+    w.press("L");
+    w.see("Log");
+    w.press("\r");
+    w.see("a.txt");
+    w.quit();
+}
+
+#[test]
+fn paths_after_the_dashes_count_from_the_folder_kelp_starts_in() {
+    let d = scratch("prefix");
+    std::fs::create_dir_all(d.join("repo/sub")).unwrap();
+    write(&d, "sub/b.txt", "one\n");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    write(&d, "sub/b.txt", "inside\n");
+    write(&d, "a.txt", "outside\n");
+    let mut w = Window::open_in(d, "repo/sub", &["diff", "HEAD", "--", "*.txt"], &[]);
+    w.see("inside");
+    assert!(!w.text().contains("outside"));
+    w.quit();
+}
+
+#[test]
+fn keys_and_colours_come_from_the_settings() {
+    let d = scratch("config");
+    write(&d, "a file.txt", "hello\n");
+    commit(&d);
+    std::fs::create_dir_all(d.join(".config/kelp")).unwrap();
+    std::fs::write(d.join(".config/kelp/config.toml"), "[keys]\n\"ctrl+t\" = \"?\"\nz = \"q\"\n[theme]\nadded = \"#010203\"\n[ide]\nenabled = false\n").unwrap();
+    write(&d, "a file.txt", "hello\nmore\n");
+    let w = Window::open(d, &[], &[]);
+    w.see("more");
+    w.wait("own colour", |w| w.raw.lock().unwrap().windows(10).any(|b| b == b"38;2;1;2;3"));
+    assert!(!w.dir.join(".claude/ide").exists());
+    // ctrl+t
+    w.press("\u{14}");
+    w.see("Push");
+    // in a list z is only a letter; after it, z stands for q
+    w.press("zzz");
+    w.see("zzz");
+    w.press("\u{1b}");
+    w.wait("closed list", |w| !w.text().contains("zzz"));
+    w.press("z");
+    w.wait("end", |w| w.raw.lock().unwrap().windows(8).any(|b| b == b"\x1b[?1000l"));
+}
+
+#[test]
+fn a_mistake_in_the_settings_is_said_and_the_window_still_opens() {
+    let d = scratch("mistake");
+    write(&d, "a.txt", "hello\n");
+    let conf = d.join("mine.toml");
+    std::fs::write(&conf, "[theme]\nadded = \"greeen\"\n").unwrap();
+    let path = conf.to_str().unwrap().to_string();
+    let mut w = Window::open(d, &[], &[("KELP_CONFIG", &path)]);
+    w.see("The settings are not used");
+    w.see("hello");
+    w.quit();
+}

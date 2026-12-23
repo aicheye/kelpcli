@@ -5,24 +5,42 @@
 //! stashed, cyan for what comes from the remote. Staged has no colour: a ✓.
 use ratatui::style::{Color, Modifier, Style};
 
-pub const GREY: Color = Color::Indexed(8);
-pub const SEL: Color = Color::Indexed(236);
-pub const ADD: Color = Color::Indexed(2);
-pub const DEL: Color = Color::Indexed(1);
-pub const MOD: Color = Color::Indexed(11);
-pub const DIR: Color = Color::Indexed(4);
-pub const STASH: Color = Color::Indexed(5);
-/// behind the part of a scrollbar that stands for the lines on screen
-pub const THUMB: Color = Color::Indexed(240);
-/// commits to pull, and the "scope:" a commit subject starts with
-pub const REMOTE: Color = Color::Indexed(6);
+/// The colours of config.toml, or the ones above.
+macro_rules! colours {
+    ($($(#[$doc:meta])* $name:ident = $set:ident, $default:expr;)*) => {
+        $($(#[$doc])* pub fn $name() -> Color {
+            crate::config::get().theme.$set.unwrap_or_else(|| Color::Indexed($default))
+        })*
+    };
+}
+
+/// A palette slot for a dark background, or the one that reads as well on a light one.
+fn shade(dark: u8, light: u8) -> u8 {
+    if Tints::detect_cached().dark { dark } else { light }
+}
+
+colours! {
+    grey = muted, 8;
+    sel = selection, shade(236, 254);
+    /// behind selected text in the editor
+    text_sel = text_selection, shade(239, 252);
+    add = added, 2;
+    del = removed, 1;
+    changed = changed, 11;
+    dir = folder, 4;
+    stash = stash, 5;
+    /// behind the part of a scrollbar that stands for the lines on screen
+    thumb = scrollbar, shade(240, 250);
+    /// commits to pull, and the "scope:" a commit subject starts with
+    remote = remote, 6;
+}
 
 /// Colour of a file status letter: green for new, red for deleted, yellow otherwise.
 pub fn status(c: char) -> Color {
     match c {
-        'A' | '?' => ADD,
-        'D' => DEL,
-        _ => MOD,
+        'A' | '?' => add(),
+        'D' => del(),
+        _ => changed(),
     }
 }
 
@@ -38,25 +56,25 @@ pub fn visible(ch: char) -> char {
 }
 
 pub fn chrome() -> Style {
-    Style::new().fg(GREY)
+    Style::new().fg(grey())
 }
 pub fn focus() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 pub fn selected() -> Style {
-    Style::new().bg(SEL).add_modifier(Modifier::BOLD)
+    Style::new().bg(sel()).add_modifier(Modifier::BOLD)
 }
 
 /// The two cells beside a line that differs from git: a green bar for an
 /// added line, a yellow one for a changed line, and a red foot where lines
 /// were removed below it (3, or 4 for a changed line with such a foot).
 pub fn mark_cells(mark: u8) -> [(&'static str, Color); 2] {
-    let (none, foot) = ((" ", GREY), ("▂", DEL));
+    let (none, foot) = ((" ", grey()), ("▂", del()));
     match mark {
-        1 => [("▎", ADD), none],
-        2 => [("▎", MOD), none],
+        1 => [("▎", add()), none],
+        2 => [("▎", changed()), none],
         3 => [foot, foot],
-        4 => [("▎", MOD), foot],
+        4 => [("▎", changed()), foot],
         _ => [none, none],
     }
 }
@@ -73,7 +91,7 @@ pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize
     // the lighter part keeps one length while it moves, and reaches both ends
     let len = (h * h).div_ceil(n).max(1);
     let start = (top * h / n).min(h - len);
-    let thumb = start..start + len;
+    let lit = start..start + len;
     for row in 0..h {
         let (a, b) = (row * n / h, ((row + 1) * n).div_ceil(h).min(n));
         let here = marks.get(a..b.max(a)).unwrap_or(&[]);
@@ -81,16 +99,16 @@ pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize
         // nothing else changed, as the thin red foot of the gutter: they take no room in the file
         let bar = [2u8, 4, 1].into_iter().find(|k| here.contains(k)).map(|k| mark_cells(k)[0].1);
         let removed = here.iter().any(|k| matches!(k, 3 | 4));
-        let on_thumb = thumb.contains(&row);
+        let on_thumb = lit.contains(&row);
         let (sign, colour) = match bar {
             Some(c) => ("▐", c),
-            None if removed => ("▂", DEL),
+            None if removed => ("▂", del()),
             // outside the lighter part, what is under the bar stays: the border of a list's box
             None if !on_thumb => continue,
-            None => (" ", GREY),
+            None => (" ", grey()),
         };
         let st = Style::new().fg(colour);
-        buf[(x, y + row as u16)].set_symbol(sign).set_style(if on_thumb { st.bg(THUMB) } else { st });
+        buf[(x, y + row as u16)].set_symbol(sign).set_style(if on_thumb { st.bg(thumb()) } else { st });
     }
     if hot {
         hover(buf, ratatui::layout::Rect { x, y, width: 1, height: h as u16 });
@@ -176,15 +194,23 @@ impl Tints {
 
     fn detect() -> Self {
         use terminal_colorsaurus::{color_palette, QueryOptions};
-        let (bg, dark) = match color_palette(QueryOptions::default()) {
-            Ok(p) => {
+        use crate::config::Background;
+        let set = crate::config::get().theme.background;
+        // tests do not ask the terminal they run in
+        let asked = if cfg!(test) { None } else { color_palette(QueryOptions::default()).ok() };
+        let (bg, dark) = match asked {
+            Some(p) => {
                 let (r, g, b) = p.background.scale_to_8bit();
                 (
                     (r, g, b),
-                    matches!(p.theme_mode(), terminal_colorsaurus::ThemeMode::Dark),
+                    match set {
+                        Background::Auto => matches!(p.theme_mode(), terminal_colorsaurus::ThemeMode::Dark),
+                        _ => set == Background::Dark,
+                    },
                 )
             }
-            Err(_) => ((0x0d, 0x11, 0x17), true),
+            None if set == Background::Light => ((0xff, 0xff, 0xff), false),
+            None => ((0x0d, 0x11, 0x17), true),
         };
         // GitHub's diff green and red, at the strength hunk uses for rows
         let (green, red, a) = if dark {
@@ -212,7 +238,7 @@ mod tests {
         let lit = |top: usize| -> Vec<usize> {
             let mut buf = Buffer::empty(Rect::new(0, 0, 1, h as u16));
             super::scrollbar(&mut buf, (0, 0), h, n, top, &[], false);
-            (0..h).filter(|&y| buf[(0, y as u16)].bg == super::THUMB).collect()
+            (0..h).filter(|&y| buf[(0, y as u16)].bg == super::thumb()).collect()
         };
         let lengths: std::collections::HashSet<usize> = (0..=n - h).map(|top| lit(top).len()).collect();
         assert_eq!(lengths.len(), 1);
