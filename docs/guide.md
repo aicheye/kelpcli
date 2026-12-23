@@ -297,17 +297,4 @@ If the file has a mistake, kelp says what it is and uses the defaults.
 
 </details>
 
-<details>
-<summary>Work on kelp itself</summary>
-
-```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-```
-
-A tag such as `v0.1.0` that matches the version in `Cargo.toml` builds the
-binaries and makes a draft release. Each archive has the licenses of the crates
-in `THIRD-PARTY-LICENSES.txt`. `kelp --licenses` prints those of the syntax
-definitions.
-
-</details>
+To work on kelp itself, see [Develop](../README.md#develop).
