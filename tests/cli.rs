@@ -349,6 +349,12 @@ fn a_reply_from_a_sandbox_reaches_the_notes() {
 }
 
 #[test]
+fn the_licenses_of_the_syntax_definitions_are_printed() {
+    let h = Home::new("licenses");
+    assert!(h.ok(&["--licenses"]).contains("Copyright"));
+}
+
+#[test]
 fn mistyped_commands_are_named() {
     let h = Home::new("typo");
     assert!(h.fails(&["stup"]).contains("kelp setup"));

@@ -259,3 +259,13 @@ are in `~/.local/state/kelp` (or `$XDG_STATE_HOME/kelp`).
 cargo test                                  # runs the window in a pseudo-terminal too
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+Kelp is licensed under either of the [Apache License 2.0](LICENSE-APACHE) or
+the [MIT license](LICENSE-MIT), at your option. The archives of a release hold
+the licenses of the crates it is built with in `THIRD-PARTY-LICENSES.txt`, and
+`kelp --licenses` prints those of the syntax definitions.
+
+Unless you say otherwise, what you contribute to kelp is licensed the same
+way, without other terms.
