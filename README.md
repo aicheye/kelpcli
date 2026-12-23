@@ -1,58 +1,52 @@
 # kelp
 
-**See what your coding agent changed, ask about it, and undo it, in one terminal window.**
+**Terminal workspace: file browser, diff viewer, git client, text editor.**
 
-![A diff in kelp, with a note on a line and the agent's reply under it](docs/review.png)
-
-Works with Claude Code, Codex, opencode and t3code, on Linux and macOS.
+![Kelp showing a diff, with the changed files and recent commits beside it](docs/diff.png)
 
 ## Install
 
-You need git 2.31 and Rust 1.90, or newer.
+Runs on Linux and macOS. You need git 2.31 and Rust 1.90, or newer.
 
 ```sh
 cargo install --locked --git https://github.com/aicheye/kelpcli
-kelp setup   # connects kelp to your agents
-kelp         # run it in any repository
+kelp
 ```
 
-In Codex, run `/hooks` once to trust kelp.
+Press `?` for every key, or use the mouse.
 
-## Ask about a line
+## Browse files
 
-Press `c` on a line and type. The agent gets your note with your next prompt,
-and its reply shows up under the line, as in the picture above.
+`1` opens your files, with a preview. Rename, move, copy and trash them, and
+undo it with `ctrl+z`.
 
-## Go back to before a prompt
+![The file browser, with a preview of a Python file](docs/files.png)
 
-Kelp saves your files each time you send a prompt. Press `K` to see what each
-one changed, or to restore the files to before it.
+## Review and commit
 
-![The list of checkpoints, one for each prompt](docs/checkpoints.png)
+`2` opens your changes. `s` stages a hunk, `C` commits, `P` pushes.
 
-## Fix it yourself
+![The commit box over a diff](docs/commit.png)
 
-Press `e` to edit the file. The bars mark the lines that changed.
+## Edit
+
+`e` opens the file, ready to type. Bars mark the lines that changed.
 
 ![The editor, with bars beside added and changed lines](docs/editor.png)
 
-## Keys
+## Works with coding agents
 
-| Key | Does |
-|---|---|
-| `?` | show every key |
-| `1` `2` | your files, your changes |
-| `s` `a` | stage the hunk, the whole file |
-| `d` | discard the hunk |
-| `C` `P` `U` | commit, push, pull |
-| `ctrl+z` | undo |
-| `q` | quit |
+Run `kelp setup` to connect Claude Code, Codex, opencode or t3code. Then:
 
-The mouse works too.
+- `c` leaves a note on a line. The agent gets it with your next prompt and
+  replies under it.
+- `K` shows what each prompt changed, and can restore your files to before it.
+
+![A note on a line of a diff, with the agent's reply under it](docs/note.png)
 
 ## More
 
-- [Guide](docs/guide.md): every feature, settings, other agents and limits
+- [Guide](docs/guide.md): all features, keys and settings
 - [Changelog](CHANGELOG.md)
 
 ## License

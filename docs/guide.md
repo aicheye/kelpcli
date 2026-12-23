@@ -1,280 +1,313 @@
 # Kelp guide
 
-Everything kelp does, in detail. The [README](../README.md) is the short version.
+**Only remember one key: `?`** It lists everything you can do where you are,
+with the key for it. Type a few letters to filter the list, or to find a file by
+name, then press `enter`. While you type in the editor, use `ctrl+p` instead.
 
-[Install](#install) · [Settings](#settings) · [Use](#use) · [With an agent](#with-an-agent) · [Files](#files) · [Limits](#limits) · [Development](#development) · [License](#license)
+![The command list over a diff](commands.png)
 
-## Install
+| I want to | Go to |
+|---|---|
+| find, move or preview files | [Files](#files) |
+| read and stage changes | [Changes](#changes) |
+| commit, push, switch branches | [Git](#git) |
+| see who changed what, and when | [History](#history) |
+| edit | [Editor](#editor) |
+| work with a coding agent | [Agents](#agents) |
+| change colours, keys or limits | [Settings](#settings) |
+| fix a problem | [Troubleshooting](#troubleshooting) |
 
-Kelp runs on Linux and macOS. It needs git 2.31 or newer, and Rust 1.90 or
-newer to build.
+## Start
+
+| Command | Opens |
+|---|---|
+| `kelp` | this folder, on your changes if there are any |
+| `kelp src` | a folder |
+| `kelp src/app.rs` | one file, to edit |
+| `kelp main` | the changes since a branch or commit |
+
+These work everywhere:
+
+| Key | Does |
+|---|---|
+| `1` `2` `3` | Files, Changes, the open file |
+| `ctrl+z` | undo |
+| `esc` | back; in Files, up a folder |
+| `q` | quit |
+
+In the editor, press `esc` once before `1`, `2`, `3` or `q`. Otherwise you type them.
+
+The mouse works too: click anything that lights up, and drag the line between
+two columns to resize them.
+
+## Files
+
+![The file browser](files.png)
+
+| Key | Does |
+|---|---|
+| `enter` / `esc` | open / go up a folder |
+| `/` | filter this folder |
+| `v` | select several |
+| `y` `x` `p` | copy, cut, paste |
+| `r` `a` `d` | rename, new, move to trash |
+| `e` | edit |
+| `o` | open in the default app |
+| `.` | show hidden files |
+
+Under `?`, **Search in all files** finds text anywhere in the folder, and
+**Open folder** switches to another project.
+
+Some previews need another program:
+
+| Preview | Needs |
+|---|---|
+| PDF | `pdftoppm` |
+| video | `ffmpeg` |
+| SVG | `rsvg-convert` |
+| archives and office files | `unzip`, `tar`, `7z` |
+
+## Changes
+
+![A diff, with the changed files and commits beside it](diff.png)
+
+**Move**
+
+| Key | Goes to |
+|---|---|
+| `]` `[` | next, previous hunk |
+| `}` `{` | next, previous file |
+| `tab` | the list on the left, and back |
+| `/` | text in the diff |
+
+**Stage**
+
+| Key | Does |
+|---|---|
+| `s` | stage or unstage the hunk |
+| `a` | stage or unstage the file |
+| `d` | discard the hunk |
+| `v`, then `s` or `d` | only the lines you select |
+
+**See more or less**
+
+| Key | Does |
+|---|---|
+| `+` `-` | more or fewer lines around the hunk |
+| `w` | wrap long lines |
+| `←` `→` | fold, unfold the file |
+
+**Layout** under `?` has two columns, and can hide changes that are only spaces.
+While those are hidden you can stage whole files, not hunks.
+
+### Keep track of a long review
+
+1. Press `f` when you have read a file. It folds, and you go to the next one.
+2. If the file changes later, it opens again and says so.
+3. Press `R` to see only what is new since you read it.
+
+Kelp remembers this after you quit.
+
+## Git
+
+![The commit box](commit.png)
+
+| Key | Does |
+|---|---|
+| `A` | stage all |
+| `C` | commit, or continue a merge or rebase |
+| `P` `U` `F` | push, pull, fetch |
+| `B` | branches: switch, new, merge, delete |
+| `S` | stash your changes |
+| `W` | worktrees |
+| `L` | log |
+
+In the commit box, `tab` goes to the description and `ctrl+s` commits.
+
+In the list on the left, `enter` opens a commit or stash, and `→` shows what
+you can do with it.
+
+**What the colours mean**
+
+| Colour | Means |
+|---|---|
+| green | added |
+| red | removed |
+| yellow | changed, or not pushed yet |
+| cyan | on the remote, not here yet |
+| magenta | stashed |
+| `✓` | staged |
+
+## History
+
+![The commits that changed one file](history.png)
+
+| Key | Does |
+|---|---|
+| `H` | list the commits that changed this file or folder |
+| `↑` `↓` | step through them |
+| `→` | compare with a commit, or bring that version back |
+| `d` in a commit | undo that hunk in your files |
+| `esc`, then `b` in the editor | show who last changed each line |
+
+## Editor
+
+![The editor](editor.png)
+
+Start typing: there are no modes to learn.
+
+| Key | Does |
+|---|---|
+| `ctrl+s` | save |
+| `ctrl+f` | find; `enter` for the next match, `shift+enter` for the one before |
+| `ctrl+r` | replace, in the file or the selected lines |
+| `ctrl+g` | go to a line |
+| `alt+click`, `ctrl+alt+↑` `↓` | add a cursor; `esc` goes back to one |
+| `esc`, then `x` | close the file |
+
+After `esc`, kelp's other keys work here too. Press `enter` to type again.
+
+**Bars beside the lines:** green is added, yellow is changed, and a red foot
+means lines below were removed. The scrollbar shows the same for the whole file.
+
+## Agents
 
 ```sh
-cargo install --locked --git https://github.com/aicheye/kelpcli
-kelp setup
+kelp setup            # connect every agent it finds
+kelp setup codex      # only this one
+kelp setup --remove   # disconnect
 ```
 
-From a release, unpack the archive for your computer and put `kelp` in a
-folder on your `PATH`. The macOS binaries are not notarized by Apple, so macOS
-blocks one that a browser downloaded until you run
-`xattr -d com.apple.quarantine kelp` on it.
+In Codex, also run `/hooks` once to trust kelp.
 
-Some features use other programs when they are there: `gh` for review
-comments, and `pdftoppm`, `ffmpeg`, `rsvg-convert`, `unzip`, `tar` and `7z`
-for previews.
+### Ask about a line
 
-`kelp setup` adds kelp's hooks to each agent it finds:
+![A note with the agent's reply](note.png)
 
-| Agent | Where the hooks go |
+1. Press `c` on a line and type your note.
+2. Send your next prompt. The agent gets the note with it.
+3. The reply shows up under your note.
+
+You can also select lines with `v`. They go with your next prompt.
+
+### Go back to before a prompt
+
+![The checkpoints, one for each prompt](checkpoints.png)
+
+Kelp saves your files each time you send a prompt. Press `K`, then:
+
+| Key | Does |
 |---|---|
-| Claude Code | `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude`) |
-| Codex | `$CODEX_HOME/hooks.json` (default `~/.codex`); run `/hooks` in Codex once to trust them |
-| opencode | `~/.config/opencode/plugins/kelp.js` |
-| t3code | uses the Claude Code and Codex hooks |
+| `enter` | show what that prompt changed |
+| `→` | restore your files to before it |
 
-Running it again changes nothing, unless the hooks call another kelp binary:
-then they are pointed at this one. Name agents to install only those:
-`kelp setup codex`. `kelp setup --remove` takes the hooks out again.
+`ctrl+z` takes a restore back. Your branch, staged files and stashes are not
+touched.
 
-Another agent works too if it can run a command when a prompt is sent and
-when it stops. Have it run `kelp hook prompt --agent <name>` and `kelp hook
-stop --agent <name>` with this JSON on stdin:
+### Hand over review comments
+
+`kelp pr` turns the open review comments of your GitHub pull request into
+notes, so the agent gets them with your next prompt. It needs `gh`.
+
+| Command | Adds comments from |
+|---|---|
+| `kelp pr` | this branch's pull request |
+| `kelp pr 12` | pull request 12 |
+| `kelp pr --all` | strangers too |
+
+Without `--all`, only comments by you and people of the repository are added,
+because the agent acts on what they say.
+
+<details>
+<summary>Connect another agent</summary>
+
+Your agent must be able to run a command when you send a prompt and when it
+stops:
+
+| When | Run |
+|---|---|
+| you send a prompt | `kelp hook prompt --agent <name>` |
+| it stops | `kelp hook stop --agent <name>` |
+
+Give both this JSON on stdin:
 
 ```json
 {"session_id": "any id", "cwd": "/path/in/the/repository", "prompt": "the prompt"}
 ```
 
-What `prompt` prints belongs in the agent's context. `stop` prints nothing, or
-`{"decision": "block", "reason": "..."}` when the agent should go on with
-`reason` as its next prompt.
+- Add what `prompt` prints to the agent's context.
+- If `stop` prints `{"decision": "block", "reason": "..."}`, send `reason` to
+  the agent as its next prompt. A note is still waiting for a reply.
+
+</details>
 
 ## Settings
 
 ```sh
-kelp config init   # writes ~/.config/kelp/config.toml, with every setting in it
-kelp config        # checks the file
+kelp config init   # write ~/.config/kelp/config.toml, with every setting in it
+kelp config        # check it for mistakes
 ```
 
-The file sets colours, keys, what the hooks do, how many checkpoints are kept
-and whether kelp offers itself to Claude Code's `/ide`. `$KELP_CONFIG` names
-another file. A file with a mistake is not used: kelp says what is wrong and
-runs with the defaults.
+For example:
 
 ```toml
-[keys]
-"ctrl+t" = "ctrl+p"    # ctrl+t opens the list of commands too
-
 [theme]
 background = "light"
-added = "#1a7f37"
+
+[keys]
+"ctrl+t" = "ctrl+p"    # ctrl+t opens the command list too
 
 [hooks]
-checkpoints = false
+checkpoints = false    # do not save files at each prompt
 ```
 
-## Use
+If the file has a mistake, kelp says what it is and uses the defaults.
 
-```sh
-kelp              # open here; shows Changes when there are any
-kelp main         # changes since a branch or commit
-kelp src/app.rs   # edit one file
-```
+## Troubleshooting
 
-Tabs: `1` Files, `2` Changes. Press `?` for every key.
-
-| Key | Does |
+| Problem | Do this |
 |---|---|
-| `s` / `a` | stage or unstage the hunk / the file |
-| `v` | select lines; then `s` stages and `d` discards only those lines |
-| `d` in a commit or checkpoint | revert that hunk (or the selected lines) in your files |
-| `ctrl+z` | undo, on every tab: a stage, discard, revert, restore, note delete, stash drop, file move or edit (`u` works too) |
-| `c` | add a note on a line |
-| `f` | the file is read: fold it and go to the next one you have not read |
-| `R` | only what is new since you read each file, on any tab |
-| `+` / `-` | more or fewer lines around the hunk |
-| `w` | wrap long lines in the diff, or cut them with `…` (kept for the next run) |
-| `K` | checkpoints |
-| `H` | history of the file or folder under the cursor, on any tab |
-| `b` | in the editor, after `esc`: who last changed each line |
-| `C` `P` `U` | commit (or continue a merge or rebase), push, pull |
-| `←` `→` | fold a file you have read, or open it; a folded file opens again when it changes |
+| macOS blocks a downloaded `kelp` | run `xattr -d com.apple.quarantine kelp` |
+| Codex never sees your notes | run `/hooks` in Codex and trust kelp |
+| `ctrl+z` does not bring back a trashed file on macOS | use Put Back in Finder |
+| a file is missing from a checkpoint | untracked files over 50 MB are left out: raise `checkpoints.max_file_mb` |
+| an old checkpoint is gone | the newest 200 are kept: raise `checkpoints.keep` |
+| the first checkpoint is not saved | about 1 GB of new files can take too long: ignore them in git, or lower `checkpoints.max_file_mb` |
+| an untracked file shows no text | it is over 20 MB |
+| `kelp pr` misses comments | it reads the first 100 threads |
 
-The editor opens ready to type: `ctrl+s` saves, `ctrl+z` undoes, `ctrl+f`
-finds. `esc` stops typing, so the keys above work in the editor too. Then
-`enter` types again, `x` closes the file and `esc` goes back with the file
-still open. `q` quits kelp, as on the other tabs.
+<details>
+<summary>Where kelp keeps its data</summary>
 
-`ctrl+f` starts with the selected text when some is selected. `enter` goes to
-the next place, `shift+enter` to the one before. The marks on the matches go
-when the box closes, on `esc`, or when you edit the file.
+| What | Where |
+|---|---|
+| settings | `~/.config/kelp/config.toml`, or `$KELP_CONFIG` |
+| notes, selection, files kept for undo | `kelp/` in the repository's git folder |
+| checkpoints | `refs/worktree/kelp/checkpoints` in git |
+| column sizes, recent folders | `~/.local/state/kelp`, or `$XDG_STATE_HOME/kelp` |
+| replies from Codex's sandbox, until kelp collects them | `kelp-<your user id>` in the temporary folder |
 
-`ctrl+r` replaces a text in the file: it asks for the text, shows how many
-places have it, then asks what to put there. With lines selected it replaces
-only in those lines. One `ctrl+z` takes the whole replace back.
+`kelp setup` adds its hooks to:
 
-`alt+click` adds a cursor, and `ctrl+alt+up` or `ctrl+alt+down` adds one on
-the next line. Typing, deleting, pasting and the arrow keys then work at
-every cursor. `esc` goes back to one cursor.
+| Agent | File |
+|---|---|
+| Claude Code, t3code | `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude`) |
+| Codex, t3code | `$CODEX_HOME/hooks.json` (default `~/.codex`) |
+| opencode | `~/.config/opencode/plugins/kelp.js` |
 
-A bar left of a line marks it as added (green) or changed (yellow) and not
-staged yet, and a red foot under a line marks lines removed after it. The
-status bar counts them for the file you are in ("1 line added  2 changed
-2 removed"); an edited line counts once, as changed. The scrollbar on the right shows the same
-marks for the whole file. The preview in Files has both too.
+</details>
 
-**Reviewing an agent's work.** A folded file counts as read: `f` folds it and
-goes to the next one, and the top right says "3 of 12 files read". Kelp
-remembers this between runs. When the agent changes a file you have read, the
-file opens again and its name says "changed since you read it". `R` then shows
-only the lines that are new since you read each file, and files you have not
-read in full. `f` works there too. Unfolding a file takes its mark back.
-
-`[more lines]` on a hunk's first row does the same as `+`: ten more lines
-above and below. Staging the hunk still stages only its changes.
-
-In the commit box `tab` or `↓` goes to the description below the subject,
-where `enter` makes a new line. `ctrl+s` commits from either. A pasted
-message is split the same way, and Amend opens with the whole message.
-
-In a diff the name of the file you are in stays on the top row. A click on it goes
-to the start of the file, and a click on its arrow folds the file.
-
-Every list and view that is longer than its window has a scrollbar on its
-right edge: click or drag it to go there. The git pane and a file's history read 50 commits, and
-older ones only when you scroll to the end of the list. While older ones
-are left, the list ends in "… scroll for older commits"; a click on that row
-reads them too.
-
-After `esc`, `b` shows who last changed each line and how long ago, and the
-commit of the cursor's line after it. `b` hides it again, and so does
-typing. While it is shown, `H` opens the history on the cursor line's commit.
-
-`H` lists the commits that changed a file or a folder in the pane on the
-left, through renames, each with the lines it added and removed. Changes you
-have not committed are the first row. The diff shows the commit you are on
-as you move. `enter` moves the keys
-into the diff, `tab` returns to the list and `esc` goes back to where you
-were. `→` on a commit offers the file's changes since that commit, and
-restoring the file as it was in it (`ctrl+z` undoes the restore).
-
-Drag the line between two columns to resize them: in Files, right of the git
-pane, and between the old and new sides of a diff. The line turns bold under
-the mouse, and the widths are kept for the next run.
-
-The pane on the left of Changes lists the staged and changed files with
-their added and removed lines, your stashes, and the newest commits under
-three headings: "To pull" (`↓`, on the remote and not here yet), "Not pushed"
-(`↑`) and "Commits". `tab` moves the keys there: `enter` opens a stash or a
-commit, `→` lists what you can do with it. While a commit is open, its whole
-message is under the list.
-
-Colours: green is added, red is removed, yellow is changed or not pushed,
-cyan comes from the remote, magenta is stashed. Staged has a `✓` and no
-colour. The counts at the bottom right are files, of the repository the
-folder in Files is in; in the editor they are the lines of the open file.
-
-With the mouse, anything a click acts on gets a lighter background under the
-pointer, and the buttons (`[stage]`, `[note]`, `▾`) swap their colours.
-
-The list under `?` has one row per thing. What else you can do with branches,
-worktrees, stashes, checkpoints or notes is in that thing's own list: a new
-branch is the first row of Branches, "Save a checkpoint now" the first row of
-Checkpoints. Two keys that go opposite ways share a row ("Next or previous
-hunk"). In the list, as in every text box, `ctrl+backspace` deletes a word.
-
-These are in the list (type a few letters, then enter) and have no key yet:
-
-- **Search in all files**: every line that holds a text, tracked or not.
-  Enter opens the file on the match; searching again returns to the same row.
-  From the editor it starts with the selected text, or the word the cursor
-  is in.
-- **Open folder**: the folders kelp was opened in, newest first, then the
-  repositories next to them. Type part of a name and press enter to open it
-  in this window.
-- **Hide or show whitespace changes**: leaves out changes that are only
-  spaces or tabs, for a file that was re-indented. Hunks cannot be staged
-  while they are hidden; `a` still stages the file.
-
-## With an agent
-
-Each of these goes through the prompt and stop hooks, so it works the same in
-every agent.
-
-- **Checkpoints.** Each prompt saves the working tree, untracked files
-  included, before the agent starts. `K` lists them: `enter` shows what that
-  prompt changed, `→` restores the files to before it. "Rewind" in the list
-  under `?` restores to before the last prompt in one step. `ctrl+z` takes a
-  restore back. The files as they were are also saved as the checkpoint
-  "Your files before the last restore". Kelp stores them under
-  `refs/worktree/kelp/checkpoints` and doesn't touch your index, branch or
-  stash. Untracked files over 50 MB are left out, and only the newest 200
-  checkpoints are kept; both numbers are settings.
-- **Notes.** Add a note on a line with `c`. Your next prompt includes it, and
-  the agent replies with `kelp note reply`. If the agent tries to stop without
-  replying, the stop hook asks it once to reply. Notes move with their line
-  when code above them changes, and a note whose line was edited or removed
-  says so. `?` then "Notes" lists every note and jumps to one.
-- **Selection.** Lines you select with `v`, or in the editor, are added to
-  your next prompt, once per selection and up to 200 lines.
-- **Status.** While an agent works on a prompt, the status bar says "agent
-  working 3 min". When it stops, a toast says how long it took and how many
-  files it changed. Nothing opens: `K` shows the changes. An interrupt in
-  Claude Code clears the status without a toast.
-- **Review comments.** `kelp pr` adds the review threads of this branch's
-  pull request on GitHub that are not resolved as notes, one note per
-  thread, so the next prompt hands them to the agent. `kelp pr 12` reads
-  pull request 12. Running it again adds only new threads. Only comments by
-  you and by the owner, members and collaborators of the repository are
-  added, because an agent acts on them: `--all` adds everyone's, and the
-  setting `pr.trusted` names others, such as a review bot. It needs the
-  `gh` command. In kelp it is the first row of the list `?` then "Notes" opens.
-
-Codex runs an agent's commands in a sandbox that cannot write to `.git`. A
-reply from there waits in `kelp-<your user id>` in the temporary folder, and
-the stop hook or an open window moves it to the notes.
-
-In Claude Code, `/ide` with kelp picked also shares the selection directly.
-
-## Files
-
-All inside the repository's git folder (`.git`, or the worktree's own git
-folder):
-
-- `kelp/notes.json`: notes
-- `kelp/selection.json`: the current selection, removed when cleared
-- `kelp/checkpoint-index`: the index used to build checkpoints
-- `kelp/originals/`: the files that the last 10 restores replaced, for undo
-- `kelp/agents.json`: which agent sessions are working
-
-Pane sizes, the list of opened folders and what each agent session has seen
-are in `~/.local/state/kelp` (or `$XDG_STATE_HOME/kelp`).
-
-## Limits
-
-- On macOS, `ctrl+z` cannot bring a file back from the trash: use Put Back in
-  Finder.
-- An untracked file over 20 MB is listed without its text.
-- An agent gives its hook 30 seconds. With about 1 GB of new untracked files
-  the first checkpoint can take longer and is then not saved; ignore such
-  files or lower `checkpoints.max_file_mb`.
-- `kelp pr` reads the first 100 review threads of a pull request.
-
-## Development
+<details>
+<summary>Work on kelp itself</summary>
 
 ```sh
-cargo test                                  # runs the window in a pseudo-terminal too
+cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
 A tag such as `v0.1.0` that matches the version in `Cargo.toml` builds the
-binaries and makes a draft release on GitHub.
+binaries and makes a draft release. Each archive has the licenses of the crates
+in `THIRD-PARTY-LICENSES.txt`. `kelp --licenses` prints those of the syntax
+definitions.
 
-## License
-
-Kelp is licensed under either of the [Apache License 2.0](../LICENSE-APACHE) or
-the [MIT license](../LICENSE-MIT), at your option. The archives of a release hold
-the licenses of the crates it is built with in `THIRD-PARTY-LICENSES.txt`, and
-`kelp --licenses` prints those of the syntax definitions.
-
-Unless you say otherwise, what you contribute to kelp is licensed the same
-way, without other terms.
+</details>
