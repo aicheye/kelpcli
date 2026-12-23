@@ -29,6 +29,14 @@ pub struct Note {
     /// for a note that `kelp pr` made: the address of the review thread it copies
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// how many replies by agents came before its text last changed on GitHub:
+    /// they do not answer what is new
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heard: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Note {
@@ -274,7 +282,7 @@ impl Store {
         let Some(p) = self.notes.iter().find(|n| n.id == parent).cloned() else { bail!("no note {parent}") };
         // replies hang off the first note of the thread
         let root = p.parent.clone().unwrap_or(p.id.clone());
-        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), stale: false, source: None, ..p })
+        self.add(Note { id: String::new(), parent: Some(root), author: author.into(), body: body.into(), stale: false, source: None, heard: 0, ..p })
     }
 
     /// Adds each of `notes` whose `source` no note has yet; a note that has it
@@ -284,9 +292,11 @@ impl Store {
         self.reload()?;
         let (mut added, mut changed) = (0, 0);
         for mut n in notes {
-            if let Some(old) = self.notes.iter_mut().find(|o| o.parent.is_none() && o.source.is_some() && o.source == n.source) {
-                if old.body != n.body {
-                    old.body = n.body;
+            if let Some(i) = self.notes.iter().position(|o| o.parent.is_none() && o.source.is_some() && o.source == n.source) {
+                if self.notes[i].body != n.body {
+                    let heard = self.notes.iter().filter(|r| !r.is_user() && r.parent.as_deref() == Some(&self.notes[i].id)).count();
+                    self.notes[i].heard = heard;
+                    self.notes[i].body = n.body;
                     changed += 1;
                 }
                 continue;
@@ -349,9 +359,8 @@ impl Store {
             .filter(|n| n.is_user())
             .filter(|n| {
                 let root = n.parent.as_deref().unwrap_or(&n.id);
-                !self.notes.iter().any(|r| {
-                    !r.is_user() && r.parent.as_deref() == Some(root) && pos(&r.id) > pos(&n.id)
-                })
+                let answers = self.notes.iter().filter(|r| !r.is_user() && r.parent.as_deref() == Some(root) && pos(&r.id) > pos(&n.id));
+                answers.count() <= n.heard
             })
             .collect()
     }
@@ -398,7 +407,7 @@ mod tests {
             parent: parent.map(String::from),
             anchor: vec![],
             stale: false,
-            source: None,
+            source: None, heard: 0,
         };
         let mut s = super::Store { path: dir.join("notes.json"), notes: vec![], mtime: None, root: dir.clone() };
         let first = s.add(note("first", None)).unwrap();

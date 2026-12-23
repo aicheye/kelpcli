@@ -213,6 +213,10 @@ fn parse(text: &str) -> Result<Config> {
     if c.checkpoints.keep == 0 {
         bail!("checkpoints.keep must be 1 or more; to save none, set hooks.checkpoints = false");
     }
+    // git reads it as an int
+    if c.checkpoints.keep > i32::MAX as usize {
+        bail!("checkpoints.keep must be {} or less", i32::MAX);
+    }
     Ok(c)
 }
 

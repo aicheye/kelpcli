@@ -301,6 +301,16 @@ fn comments_by_strangers_are_left_out_of_the_notes() {
     assert!(said.contains("Added 1 note") && said.contains("Left out 2 comments") && said.contains("(eve)") && said.contains("kelp pr 7 --all"), "{said}");
     let told = h.hook("prompt", "s1");
     assert!(told.contains("ada: rename this") && !told.contains("eve"), "{told}");
+    // what a reviewer adds after the agent's reply is new to the agent
+    h.ok(&["note", "reply", "n1", "done"]);
+    assert_eq!(h.hook("prompt", "s1"), "");
+    let more = json!({ "data": { "repository": { "pullRequest": { "headRefName": "main", "reviewThreads": { "nodes": [thread(vec![comment("ada", "MEMBER", "rename this"), comment("ada", "MEMBER", "still wrong")])] } } } } });
+    std::fs::write(bin.join("answer"), more.to_string()).unwrap();
+    h.ok(&["pr", "7"]);
+    assert!(h.hook("prompt", "s1").contains("still wrong"));
+    h.ok(&["note", "reply", "n1", "done again"]);
+    assert_eq!(h.ok(&["note", "list", "--open"]), "");
+    std::fs::write(bin.join("answer"), answer.to_string()).unwrap();
     // a name in the settings, and the option
     h.config("[pr]\ntrusted = [\"eve\"]");
     assert!(h.ok(&["pr", "7"]).contains("Added 1 note"));

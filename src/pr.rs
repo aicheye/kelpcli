@@ -97,6 +97,7 @@ fn notes_from(answer: &Value, keep: impl Fn(&Value) -> bool) -> (Vec<Note>, Left
             anchor: vec![],
             stale: false,
             source: first["url"].as_str().map(String::from),
+            heard: 0,
         });
     }
     (out, left)

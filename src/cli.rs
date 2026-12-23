@@ -84,7 +84,7 @@ pub fn note(args: &[String]) -> Result<()> {
             if line == 0 {
                 bail!("Lines count from 1");
             }
-            let note = Note { id: String::new(), file, side: side.into(), line, body: text.join(" "), author, parent: None, anchor: vec![], stale: false, source: None };
+            let note = Note { id: String::new(), file, side: side.into(), line, body: text.join(" "), author, parent: None, anchor: vec![], stale: false, source: None, heard: 0 };
             println!("{}", store.add(note)?);
         }
         ["reply", id, text @ ..] if !text.is_empty() => println!("{}", store.reply(id, &author, &text.join(" "))?),

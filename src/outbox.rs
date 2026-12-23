@@ -14,10 +14,10 @@ struct Waiting {
     note: Note,
 }
 
-/// The folders it may be in: `$TMPDIR` can differ between two terminals.
+/// The folders it may be in. /tmp comes first: `$TMPDIR` can differ between two terminals.
 fn dirs() -> Vec<PathBuf> {
     let name = format!("kelp-{}", rustix::process::getuid().as_raw());
-    let mut dirs = vec![std::env::temp_dir().join(&name), Path::new("/tmp").join(&name)];
+    let mut dirs = [PathBuf::from("/tmp"), std::env::temp_dir()].map(|d| d.canonicalize().unwrap_or(d).join(&name)).to_vec();
     dirs.dedup();
     dirs
 }

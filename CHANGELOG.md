@@ -22,6 +22,11 @@ Fixed:
 
 - A crash or a full disk while the editor saves no longer cuts the file short.
 - An agent in Codex's sandbox could not reply to a note.
+- Restoring a checkpoint could delete or overwrite files that checkpoints leave
+  out: a large one, one in a nested repository, or, on `ctrl+z`, an ignored one.
+- Two agents starting together in a large repository could both lose their
+  checkpoint.
+- What a reviewer added on GitHub after the agent's reply never reached it.
 - In opencode, kelp's reminder about a note counted as a prompt, so "Rewind"
   went back to after the agent's work.
 - `kelp setup` wrote over a settings file it could not read.

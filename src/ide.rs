@@ -59,7 +59,9 @@ fn lock_dir() -> Option<PathBuf> {
 /// kelp takes them again, so Claude Code's retries to the old address connect.
 fn saved() -> Option<(PathBuf, Value)> {
     let p = crate::disk::home()?.join(".cache/kelp/ide.json");
-    let v = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    // others could read the tokens in the file of an earlier version: they are not used again
+    let open = std::fs::metadata(&p).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
+    let v = std::fs::read_to_string(&p).ok().filter(|_| !open).and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     Some((p, v))
 }
 

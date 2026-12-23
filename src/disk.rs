@@ -29,6 +29,19 @@ pub fn claude_dir() -> Option<PathBuf> {
     env_path("CLAUDE_CONFIG_DIR").or_else(|| Some(home()?.join(".claude")))
 }
 
+/// The file that `path` leads to through links, one that is not there yet included.
+fn target(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        if let Ok(real) = std::fs::canonicalize(&p) {
+            return real;
+        }
+        let Ok(to) = std::fs::read_link(&p) else { break };
+        p = p.parent().unwrap_or(Path::new("")).join(to);
+    }
+    p
+}
+
 /// Writes `bytes` to a new file beside `path`, for a rename over it. The
 /// process id is in its name: two kelps that write at once must not share it.
 fn beside(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<PathBuf> {
@@ -63,7 +76,7 @@ fn rename(tmp: &Path, path: &Path) -> Result<()> {
 /// Replaces `path` in one step: readers see the old text or the new one. A
 /// link stays a link, and the file keeps its mode; a new one gets `mode`.
 fn replace(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = target(path);
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     rename(&beside(&path, bytes, mode, sync)?, &path)
 }
@@ -86,7 +99,7 @@ fn needs_its_inode(path: &Path, old: &std::fs::Metadata, new: &std::fs::Metadata
 /// its text. Mostly by a rename, as above. Where that would lose something,
 /// the file is written over, with a copy of the new text kept until it is done.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = target(path);
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     let full = |e: &std::io::Error| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded);
     let old = match std::fs::metadata(&path) {
@@ -100,8 +113,9 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     if old.is_file() {
         match beside(&path, bytes, 0o600, true) {
             Ok(tmp) => {
-                if std::fs::metadata(&tmp).is_ok_and(|new| !needs_its_inode(&path, &old, &new)) {
-                    return rename(&tmp, &path);
+                // the rename fails for a file that is mounted by itself, as in a container
+                if std::fs::metadata(&tmp).is_ok_and(|new| !needs_its_inode(&path, &old, &new)) && rename(&tmp, &path).is_ok() {
+                    return Ok(());
                 }
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -149,16 +163,25 @@ pub fn write_private(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 /// Waits until no other kelp holds the lock file `path`, and holds it until
 /// the result is dropped. After 2 seconds, or on a disk without locks, goes on without.
 pub fn lock(path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-    for _ in 0..200 {
+    lock_for(path, 2).ok().flatten()
+}
+
+/// The same for `secs` seconds, and an error when another kelp still holds it then.
+pub fn lock_for(path: &Path, secs: u64) -> Result<Option<std::fs::File>> {
+    let open = || {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    };
+    let Some(f) = open() else { return Ok(None) };
+    let start = std::time::Instant::now();
+    loop {
         match f.try_lock() {
-            Ok(()) => return Some(f),
+            Ok(()) => return Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() >= secs => return Err(std::io::Error::new(ErrorKind::TimedOut, "another kelp is still busy with it")),
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    None
 }
 
 /// A short name for `bytes` that is the same in every version of kelp (FNV-1a).
@@ -218,12 +241,16 @@ mod tests {
         std::fs::hard_link(at("a"), at("b")).unwrap();
         save(&at("a"), b"newer").unwrap();
         assert_eq!(read("b"), "newer");
+        // a link to a file that is not there yet makes that file
+        std::os::unix::fs::symlink("later", at("to-later")).unwrap();
+        save(&at("to-later"), b"x").unwrap();
+        assert!(at("to-later").is_symlink() && read("later") == "x");
         // a new file, in a new folder, with the longest name there is
         let long = format!("sub/{}", "x".repeat(255));
         save(&at(&long), b"n").unwrap();
         save(&at(&long), b"m").unwrap();
         assert_eq!(read(&long), "m");
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 6);
         assert_eq!(std::fs::read_dir(d.join("sub")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -925,7 +925,7 @@ impl App {
             }
             InputKind::Note { anchor: Some((file, side, line)), .. } => {
                 let author = "user".into();
-                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false, source: None };
+                let n = notes::Note { id: String::new(), file, side: side.into(), line, body: text.into(), author, parent: None, anchor: vec![], stale: false, source: None, heard: 0 };
                 self.store.add(n)?;
             }
             InputKind::NewBranch { from } => {
