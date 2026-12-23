@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Browse files, review changes and edit them in one terminal window, next to a coding agent"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/aicheye/kelpcli"
 readme = "README.md"
 keywords = ["git", "diff", "tui", "terminal", "agent"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["/.github", "/FEEDBACK.md"]
+exclude = ["/.github", "/scripts", "/FEEDBACK.md"]
 
 [[bin]]
 name = "kelp"

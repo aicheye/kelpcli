@@ -267,3 +267,13 @@ cargo clippy --all-targets -- -D warnings
 
 A tag such as `v0.1.0` that matches the version in `Cargo.toml` builds the
 binaries and makes a draft release on GitHub.
+
+## License
+
+Kelp is licensed under either of the [Apache License 2.0](LICENSE-APACHE) or
+the [MIT license](LICENSE-MIT), at your option. The archives of a release hold
+the licenses of the crates it is built with in `THIRD-PARTY-LICENSES.txt`, and
+`kelp --licenses` prints those of the syntax definitions.
+
+Unless you say otherwise, what you contribute to kelp is licensed the same
+way, without other terms.

@@ -39,8 +39,9 @@ jobs:
           version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           name="kelp-$version-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/kelp" README.md CHANGELOG.md "$name/"
-          if [ -f LICENSE ]; then cp LICENSE "$name/"; fi
+          cp "target/${{ matrix.target }}/release/kelp" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
+          python3 scripts/third-party.py ${{ matrix.target }} > "$name/THIRD-PARTY-LICENSES.txt"
+          "target/${{ matrix.target }}/release/kelp" --licenses >> "$name/THIRD-PARTY-LICENSES.txt"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4

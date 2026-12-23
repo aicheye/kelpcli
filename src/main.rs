@@ -2050,6 +2050,8 @@ fn main() -> Result<()> {
         Some("-h" | "--help" | "help") => {
             return cli::say(HELP);
         }
+        // those of the syntax definitions, which are part of the binary
+        Some("--licenses") => return cli::say(&two_face::acknowledgement::listing().to_md()),
         Some("-V" | "--version") => {
             println!("kelp {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
