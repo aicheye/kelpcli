@@ -724,10 +724,21 @@ fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
     w.see("Staged a.txt");
     assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
     assert!(git(&w.dir, &["ls-files", "-u"]).is_empty());
+    // ctrl+s from habit in Files leaves it staged
+    w.press("1");
+    w.see("1 Files");
+    std::thread::sleep(Duration::from_millis(300));
+    w.press("\u{13}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
     // a merge does not go on without changes that are not staged, unless told to
     write(&w.dir, "a.txt", "one more edit\n");
     w.press("2");
     w.see("one more edit");
+    // ctrl+s, ctrl+a and ctrl+u
+    w.press("\u{13}\u{1}\u{15}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
     w.press("C");
     w.see("Continue without these changes?");
     w.press("\u{1b}");

@@ -829,6 +829,8 @@ impl App {
             }
             KeyCode::Esc => Act::Back,
             KeyCode::Char('c') if ctrl => Act::Copy,
+            // keys from other programs, such as ctrl+s to save or ctrl+u to scroll, change nothing here
+            KeyCode::Char('s' | 'a' | 'd' | 'e' | 'u' | 'v' | 'y') if ctrl => return Ok(()),
             KeyCode::Char('y') => Act::Copy,
             KeyCode::Char('v') => Act::Mark,
             // ctrl+z undoes on every tab; u is the same key without the modifier
