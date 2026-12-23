@@ -61,8 +61,11 @@ impl File {
     /// A patch holding only hunk `h`, for `git apply`, or `git apply -R`
     /// with `reverse`.
     pub fn patch(&self, h: usize, reverse: bool) -> String {
+        let hunk = &self.hunks[h];
+        let parts: Vec<&str> = hunk.header.split(' ').collect();
+        let place = hunk_header(&hunk.header, range_start(parts[1]).1, range_start(parts[2]).1, reverse, &mut 0);
         let mut p = String::new();
-        for l in self.head_for(reverse).iter().chain(&self.hunks[h].raw) {
+        for l in self.head_for(reverse).iter().chain([&place]).chain(&hunk.raw[1..]) {
             p.push_str(l);
             p.push('\n');
         }
@@ -96,6 +99,7 @@ impl File {
         let (drop, ctx) = if reverse { (b'-', b'+') } else { (b'+', b'-') };
         let mut p = String::new();
         let mut partial = false;
+        let mut shift = 0;
         for (h, keep) in sel {
             let hunk = &self.hunks[*h];
             let mut body = Vec::new();
@@ -156,11 +160,8 @@ impl File {
             if !body.iter().any(|l| l.starts_with('+') || l.starts_with('-')) {
                 continue;
             }
-            let parts: Vec<&str> = hunk.header.split(' ').collect();
-            let (o, _) = range_start(parts[1]);
-            let (n, _) = range_start(parts[2]);
-            // git apply finds the place by context, so the new start can stay as it was
-            p += &format!("@@ -{o},{olds} +{n},{news} @@\n");
+            p += &hunk_header(&hunk.header, olds, news, reverse, &mut shift);
+            p.push('\n');
             for l in body {
                 p += &l;
                 p.push('\n');
@@ -316,6 +317,11 @@ fn unquote(s: &str) -> String {
         out.push(match c {
             b'n' => b'\n',
             b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'v' => 11,
+            b'f' => 12,
             // three octal digits, the first already read
             b'0'..=b'7' if i + 2 <= b.len() => {
                 let v = u8::from_str_radix(std::str::from_utf8(&b[i - 1..i + 2]).unwrap_or("?"), 8).unwrap_or(b'?');
@@ -510,6 +516,22 @@ fn untracked_from(path: &str, bytes: Vec<u8>) -> File {
     f.added = lines.len();
     f.hunks.push(Hunk { header, lines, raw });
     f
+}
+
+/// The header of a hunk in a patch that may leave out hunks or lines before it.
+/// `git apply` looks for a hunk first at its start on the side it writes, so
+/// in a file that repeats itself a wrong start there changes another copy.
+/// `shift` is how many lines the hunks before it in the patch add on that side.
+fn hunk_header(header: &str, olds: u32, news: u32, reverse: bool, shift: &mut i64) -> String {
+    let parts: Vec<&str> = header.split(' ').collect();
+    // the side the patch is applied to keeps its start; an empty range names the line before it
+    let (from, had, made) = if reverse { (parts[2], news, olds) } else { (parts[1], olds, news) };
+    let from = range_start(from).0;
+    let before = from as i64 - (had > 0) as i64;
+    let to = before + *shift + (made > 0) as i64;
+    *shift += made as i64 - had as i64;
+    let (o, n) = if reverse { (to, from as i64) } else { (from as i64, to) };
+    format!("@@ -{o},{olds} +{n},{news} @@")
 }
 
 fn range_start(s: &str) -> (u32, u32) {
@@ -1076,5 +1098,169 @@ mod tests {
         assert_eq!(super::unquote("plain name"), "plain name");
         let diff = "diff --git \"a/x\\ty\" \"b/x\\ty\"\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(super::parse(diff, super::Section::Changes)[0].path, "x\ty");
+    }
+
+    /// Ten equal lines added at the top, one line changed further down in a
+    /// file that repeats itself: the change must not land in another copy.
+    #[test]
+    fn a_hunk_staged_alone_goes_to_its_own_place() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = temp_repo("repeats");
+        let block = "{\n  a\n  b\n  c\n}\n";
+        let old = block.repeat(8);
+        let changed = [&block.repeat(4), "{\n  a\n  B\n  c\n}\n", &block.repeat(3)].concat();
+        let new = "top\n".repeat(10) + &changed;
+        std::fs::write(d.join("f"), &old).unwrap();
+        git_in(&d, &["add", "f"], None);
+        std::fs::write(d.join("f"), &new).unwrap();
+        let f = super::parse(&git_in(&d, &["diff", "-U3"], None), Section::Changes).remove(0);
+        assert_eq!(f.hunks.len(), 2);
+        let all = vec![(1, (0..f.hunks[1].lines.len()).collect())];
+        for patch in [f.patch(1, false), f.patch_lines(&all, false)] {
+            git_in(&d, &["apply", "--cached"], Some(&patch));
+            assert_eq!(git_in(&d, &["show", ":f"], None), changed);
+            git_in(&d, &["apply", "--cached", "-R"], Some(&patch));
+        }
+        git_in(&d, &["add", "f"], None);
+        for patch in [f.patch(1, true), f.patch_lines(&all, true)] {
+            git_in(&d, &["apply", "--cached", "-R"], Some(&patch));
+            assert_eq!(git_in(&d, &["show", ":f"], None), "top\n".repeat(10) + &old);
+            git_in(&d, &["add", "f"], None);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every ASCII character a name can have, as git itself quotes it.
+    #[test]
+    fn names_with_any_ascii_character_are_read_back() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = temp_repo("names");
+        let id = git_in(&d, &["hash-object", "-w", "--stdin"], Some("x\n"));
+        let names: Vec<String> = (1..128u8).filter(|&b| b != b'/').map(|b| format!("a{}b.txt", b as char)).collect();
+        let entries: String = names.iter().map(|n| format!("100644 {}\t{n}\0", id.trim())).collect();
+        git_in(&d, &["update-index", "-z", "--index-info"], Some(&entries));
+        let diff = git_in(&d, &["-c", "core.quotePath=false", "diff", "--cached"], None);
+        let read: Vec<String> = super::parse(&diff, Section::Staged).into_iter().map(|f| f.path).collect();
+        assert_eq!(read, names);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("kelp-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        git_in(&d, &["init", "-q"], None);
+        d
+    }
+
+    use proptest::prelude::*;
+
+    type Bytes = Vec<u8>;
+
+    /// A file and an edited copy. The file repeats a few lines, so the text
+    /// around a hunk often occurs in several places.
+    fn edited_file() -> impl Strategy<Value = (Bytes, Bytes)> {
+        let line = || prop::sample::select(vec![&b"a"[..], b"b", b"", b"-- c", b"d\r", b"caf\xe9"]);
+        // for each old line: 0 deletes it, 1 puts a line before it, 2 replaces it, others keep it
+        let edits = prop::collection::vec((0..24u8, line()), 0..60);
+        let lines = (prop::collection::vec(line(), 1..8), edits)
+            .prop_map(|(part, edits)| part.into_iter().cycle().zip(edits).map(|(l, (edit, other))| (l, edit, other)).collect::<Vec<_>>());
+        (lines, prop::collection::vec(line(), 0..3), any::<bool>(), any::<bool>()).prop_map(|(lines, end, old_nl, new_nl)| {
+            let old: Vec<&[u8]> = lines.iter().map(|l| l.0).collect();
+            let mut new: Vec<&[u8]> = vec![];
+            for (l, edit, other) in lines {
+                match edit {
+                    0 => {}
+                    1 => new.extend([other, l]),
+                    2 => new.push(other),
+                    _ => new.push(l),
+                }
+            }
+            new.extend(end);
+            let join = |l: Vec<&[u8]>, nl: bool| {
+                let mut b = l.join(&b'\n');
+                if nl && !l.is_empty() {
+                    b.push(b'\n');
+                }
+                b
+            };
+            (join(old, old_nl), join(new, new_nl))
+        })
+    }
+
+    /// What the file must be after the picked lines are staged (from `old`), or
+    /// unstaged with `reverse` (from `new`). Worked out from the files and the
+    /// line numbers, not from the patch.
+    fn expected(old: &[u8], new: &[u8], f: &super::File, picked: &[(usize, HashSet<usize>)], reverse: bool) -> Bytes {
+        let split = |b: &[u8]| -> Vec<Bytes> { b.split_inclusive(|&c| c == b'\n').map(|l| l.to_vec()).collect() };
+        let (old, new) = (split(old), split(new));
+        let base = if reverse { &new } else { &old };
+        let (mut out, mut at) = (vec![], 0);
+        for (h, hunk) in f.hunks.iter().enumerate() {
+            for (i, l) in hunk.lines.iter().enumerate() {
+                let pick = picked.iter().any(|(ph, set)| *ph == h && set.contains(&i));
+                let (here, there) = if reverse { (l.new, l.old) } else { (l.old, l.new) };
+                if let Some(n) = here {
+                    let n = n as usize - 1;
+                    out.extend_from_slice(&base[at..n]);
+                    if there.is_some() || !pick {
+                        out.push(base[n].clone());
+                    }
+                    at = n + 1;
+                } else if pick {
+                    out.push(if reverse { &old } else { &new }[there.unwrap() as usize - 1].clone());
+                }
+            }
+        }
+        out.extend_from_slice(&base[at..]);
+        // only the last line of a file can go without a line break
+        let last = out.len().saturating_sub(1);
+        for l in out.iter_mut().take(last).filter(|l| !l.ends_with(b"\n")) {
+            l.push(b'\n');
+        }
+        out.concat()
+    }
+
+    /// Stages and unstages parts of random edits with git, and compares the
+    /// index with the file those lines must give.
+    #[test]
+    fn any_lines_or_hunk_can_be_staged_and_unstaged() {
+        let _lock = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = temp_repo("random-lines");
+        let index = |b: &[u8]| {
+            let id = git_in(&d, &["hash-object", "-w", "--stdin", "--no-filters"], Some(&super::text(b)));
+            git_in(&d, &["update-index", "--add", "--cacheinfo", &format!("100644,{},f", id.trim())], None);
+        };
+        let shown = || super::bytes(&git_in(&d, &["show", ":f"], None));
+        let config = ProptestConfig { cases: 200, failure_persistence: None, ..Default::default() };
+        proptest!(config, |((old, new) in edited_file(), picks in prop::collection::vec(any::<bool>(), 1..40), one in any::<prop::sample::Index>(), whole in any::<bool>())| {
+            prop_assume!(old != new);
+            index(&old);
+            std::fs::write(d.join("f"), &new).unwrap();
+            let f = super::parse(&git_in(&d, &["diff", "-U3", "--", "f"], None), Section::Changes).remove(0);
+            // one whole hunk, or any changed lines
+            let hunk = one.index(f.hunks.len());
+            let mut pick = picks.iter().cycle();
+            let picked: Vec<(usize, HashSet<usize>)> = f.hunks.iter().enumerate().map(|(h, x)| {
+                let changed = x.lines.iter().enumerate().filter(|(_, l)| l.old.is_none() || l.new.is_none());
+                (h, changed.filter(|_| if whole { h == hunk } else { *pick.next().unwrap() }).map(|(i, _)| i).collect())
+            }).filter(|(_, set): &(usize, HashSet<usize>)| !set.is_empty()).collect();
+            prop_assume!(!picked.is_empty());
+            for (reverse, args) in [(false, &["apply", "--cached"][..]), (true, &["apply", "--cached", "-R"])] {
+                index(if reverse { &new } else { &old });
+                let patch = if whole { f.patch(hunk, reverse) } else { f.patch_lines(&picked, reverse) };
+                git_in(&d, args, Some(&patch));
+                let (got, want) = (shown(), expected(&old, &new, &f, &picked, reverse));
+                prop_assert_eq!(super::text(&got), super::text(&want), "reverse {}, patch:\n{}", reverse, patch);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    proptest! {
+        #[test]
+        fn text_keeps_every_byte(b in prop::collection::vec(prop_oneof![any::<u8>(), prop::sample::select(vec![0xefu8, 0x9e, 0x9f, 0x80, 0xbf])], 0..40)) {
+            prop_assert_eq!(super::bytes(&super::text(&b)), b);
+        }
     }
 }
