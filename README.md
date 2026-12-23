@@ -13,6 +13,11 @@ cargo install --locked --git https://github.com/aicheye/kelpcli
 kelp setup
 ```
 
+From a release, unpack the archive for your computer and put `kelp` in a
+folder on your `PATH`. The macOS binaries are not notarized by Apple, so macOS
+blocks one that a browser downloaded until you run
+`xattr -d com.apple.quarantine kelp` on it.
+
 Some features use other programs when they are there: `gh` for review
 comments, and `pdftoppm`, `ffmpeg`, `rsvg-convert`, `unzip`, `tar` and `7z`
 for previews.
@@ -259,6 +264,9 @@ are in `~/.local/state/kelp` (or `$XDG_STATE_HOME/kelp`).
 cargo test                                  # runs the window in a pseudo-terminal too
 cargo clippy --all-targets -- -D warnings
 ```
+
+A tag such as `v0.1.0` that matches the version in `Cargo.toml` builds the
+binaries and makes a draft release on GitHub.
 
 ## License
 
