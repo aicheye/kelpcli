@@ -23,6 +23,8 @@ Fixed:
 - A crash or a full disk while the editor saves no longer cuts the file short.
 - An agent in Codex's sandbox could not reply to a note.
 - What a reviewer added on GitHub after the agent's reply never reached it.
+- In opencode, kelp's reminder about a note counted as a prompt, so "Rewind"
+  went back to after the agent's work.
 - `kelp setup` wrote over a settings file it could not read.
 - Notes and replies written at the same moment by two processes could be lost.
 - Notes were sent again with every prompt in a folder with a space in its path,

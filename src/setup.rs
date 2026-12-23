@@ -157,9 +157,15 @@ export const Kelp = async ({{ $, directory, client }}) => {{
     const r = await $`${{KELP}} hook ${{mode}} --agent opencode < ${{new Response(JSON.stringify(input))}}`.quiet().nothrow();
     return r.stdout.toString().trim();
   }};
+  // what this plugin itself asked for, by session: not a prompt by the user
+  const asked = new Map();
   return {{
     "chat.message": async (input, output) => {{
       const part = output.parts.find((p) => p.type === "text");
+      if (part && asked.get(input.sessionID) === part.text) {{
+        asked.delete(input.sessionID);
+        return;
+      }}
       const text = await hook("prompt", {{ session_id: input.sessionID, cwd: directory, prompt: part?.text ?? "" }});
       if (text && part) part.text += "\n\n" + text;
     }},
@@ -169,6 +175,7 @@ export const Kelp = async ({{ $, directory, client }}) => {{
       const out = await hook("stop", {{ session_id: id, cwd: directory }});
       if (!out) return;
       const {{ reason }} = JSON.parse(out);
+      asked.set(id, reason);
       await client.session.promptAsync({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: reason }}] }} }});
     }},
   }};
