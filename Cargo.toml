@@ -29,3 +29,6 @@ textwrap = "0.16.4"
 trash = "5.4.2"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 two-face = "0.5.3"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
