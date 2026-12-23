@@ -13,6 +13,11 @@ cargo install --locked --git https://github.com/aicheye/kelpcli
 kelp setup
 ```
 
+From a release, unpack the archive for your computer and put `kelp` in a
+folder on your `PATH`. The macOS binaries are not notarized by Apple, so macOS
+blocks one that a browser downloaded until you run
+`xattr -d com.apple.quarantine kelp` on it.
+
 Some features use other programs when they are there: `gh` for review
 comments, and `pdftoppm`, `ffmpeg`, `rsvg-convert`, `unzip`, `tar` and `7z`
 for previews.
@@ -222,6 +227,10 @@ every agent.
   added, because an agent acts on them: `--all` adds everyone's, and the
   setting `pr.trusted` names others, such as a review bot. It needs the
   `gh` command. In kelp it is the first row of the list `?` then "Notes" opens.
+
+Codex runs an agent's commands in a sandbox that cannot write to `.git`. A
+reply from there waits in `kelp-<your user id>` in the temporary folder, and
+the stop hook or an open window moves it to the notes.
 
 In Claude Code, `/ide` with kelp picked also shares the selection directly.
 

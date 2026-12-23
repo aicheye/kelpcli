@@ -261,3 +261,134 @@ fn a_mistake_in_the_settings_is_said_and_the_window_still_opens() {
     w.see("hello");
     w.quit();
 }
+
+#[test]
+fn commits_with_a_message_and_pushes() {
+    let d = scratch("commit");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    git(&d, &["init", "-q", "--bare", "../remote.git"]);
+    git(&d, &["remote", "add", "origin", "../remote.git"]);
+    git(&d, &["push", "-q", "-u", "origin", "main"]);
+    write(&d, "a.txt", "one\nnew line\n");
+    write(&d, "left.txt", "not staged\n");
+    git(&d, &["add", "a.txt"]);
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("new line");
+    w.press("C");
+    w.see("tab: description");
+    w.press("The subject\tand a body\u{13}");
+    w.wait("commit", |w| git(&w.dir, &["log", "-1", "--format=%s|%b"]).trim() == "The subject|and a body");
+    assert_eq!(git(&w.dir, &["show", "--name-only", "--format="]), "a.txt\n");
+    assert_eq!(git(&w.dir, &["status", "--porcelain"]), "?? left.txt\n");
+    w.see("Committed");
+    w.press("P");
+    w.wait("push", |w| git(&w.dir, &["rev-parse", "main"]) == git(&w.dir, &["--git-dir=../remote.git", "rev-parse", "main"]));
+    w.quit();
+}
+
+#[test]
+fn an_edited_file_is_saved_as_it_was_otherwise() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("edit");
+    write(&d, "run.sh", "echo one\r\necho two\r\n");
+    std::fs::set_permissions(d.join("repo/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit(&d);
+    let mut w = Window::open(d, &["run.sh"], &[]);
+    w.see("echo two");
+    w.press("ls; ");
+    w.see("ls; echo one");
+    w.press("\u{13}");
+    let file = w.dir.join("repo/run.sh");
+    w.wait("saved file", |_| std::fs::read_to_string(&file).unwrap() == "ls; echo one\r\necho two\r\n");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    // nothing is left beside it
+    assert_eq!(std::fs::read_dir(w.dir.join("repo")).unwrap().count(), 2);
+    // ctrl+z takes the edit back, and the save writes that
+    // (it goes back word by word)
+    w.press("\u{1a}\u{1a}");
+    w.wait("undone edit", |w| !w.text().contains("ls"));
+    w.press("\u{13}");
+    w.wait("saved undo", |_| std::fs::read_to_string(&file).unwrap() == "echo one\r\necho two\r\n");
+    w.press("\u{1b}");
+    w.see("READ");
+    w.quit();
+}
+
+#[test]
+fn a_checkpoint_is_restored_and_the_restore_undone() {
+    let d = scratch("restore");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    write(&d, "a.txt", "mine\n");
+    write(&d, "untracked.txt", "mine too\n");
+    // the hook that an agent runs at a prompt
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_kelp")).args(["hook", "prompt"]).env("HOME", &d).current_dir(d.join("repo")).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let input = format!("{{\"session_id\":\"s\",\"cwd\":{:?},\"prompt\":\"break things\"}}", d.join("repo"));
+    hook.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    assert!(hook.wait().unwrap().success());
+    // what the agent does
+    write(&d, "a.txt", "broken\n");
+    std::fs::remove_file(d.join("repo/untracked.txt")).unwrap();
+    write(&d, "made.txt", "by the agent\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("broken");
+    w.press("K");
+    w.see("break things");
+    // right opens what can be done with the checkpoint
+    w.press("\u{1b}[C");
+    w.see("Restore files to before this prompt");
+    w.press("Restore files\r");
+    let read = |w: &Window, f: &str| std::fs::read_to_string(w.dir.join("repo").join(f)).unwrap_or_default();
+    w.see("Current files are saved first");
+    w.press("\r");
+    w.wait("restored files", |w| read(w, "a.txt") == "mine\n" && read(w, "untracked.txt") == "mine too\n" && read(w, "made.txt").is_empty());
+    w.see("mine");
+    w.press("\u{1a}");
+    w.wait("undone restore", |w| read(w, "a.txt") == "broken\n" && read(w, "untracked.txt").is_empty() && read(w, "made.txt") == "by the agent\n");
+    w.quit();
+}
+
+#[test]
+fn a_conflict_is_marked_resolved_and_the_merge_finished() {
+    let d = scratch("conflict");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "-b", "other"]);
+    write(&d, "a.txt", "theirs\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "main"]);
+    write(&d, "a.txt", "ours\n");
+    commit(&d);
+    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("Merging, 1 conflict");
+    write(&w.dir, "a.txt", "both\n");
+    w.see("No conflict markers are left");
+    w.press("s");
+    w.wait("resolved file", |w| git(&w.dir, &["ls-files", "-u"]).is_empty());
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "both\n");
+    w.wait("end of the conflict", |w| !w.text().contains("1 conflict"));
+    // the merge has its message already
+    w.press("C");
+    w.wait("merge commit", |w| git(&w.dir, &["rev-list", "--count", "--merges", "HEAD"]) == "1\n");
+    w.quit();
+}
+
+#[test]
+fn a_tiny_window_and_an_empty_repository_do_not_crash() {
+    let d = scratch("tiny");
+    let mut w = Window::open(d, &["diff"], &[]);
+    std::thread::sleep(Duration::from_millis(500));
+    for (rows, cols) in [(1, 1), (2, 5), (3, 10), (5, 200), (60, 4), (36, 120)] {
+        w._pty.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        for keys in ["1", "2", "3", "?", "\u{1b}", "K", "\u{1b}", "C", "\u{1b}", "sadvR+-w"] {
+            w.press(keys);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(w.child.try_wait().unwrap().is_none(), "it ended at {rows} rows and {cols} columns");
+        w.press("\u{1b}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    w.quit();
+}

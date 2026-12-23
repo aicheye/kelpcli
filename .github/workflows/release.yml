@@ -1,14 +1,19 @@
 # A tag v<version> builds the binaries and makes a draft release with them.
-# Nothing is public until the draft is published by hand.
+# Nothing is public until the draft is published by hand. A change to this file
+# builds the binaries too, to test it, and makes no release.
 name: release
 on:
   push:
     tags: ["v*"]
+    # GitHub does not look at the paths for a tag
+    branches: ["**"]
+    paths: [.github/workflows/release.yml]
 permissions:
   contents: read
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
@@ -20,12 +25,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: It runs
+        run: |
+          "target/${{ matrix.target }}/release/kelp" --version
+          # what macOS needs to run it at all; it is not notarized
+          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --verbose "target/${{ matrix.target }}/release/kelp" || codesign --sign - "target/${{ matrix.target }}/release/kelp"; fi
       - name: Pack
         run: |
-          name="kelp-$GITHUB_REF_NAME-${{ matrix.target }}"
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          name="kelp-$version-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/kelp" README.md CHANGELOG.md "$name/"
           if [ -f LICENSE ]; then cp LICENSE "$name/"; fi
@@ -38,6 +50,7 @@ jobs:
           if-no-files-found: error
   release:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,6 +58,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" kelp-* --draft --verify-tag --title "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+      # v0.2.0-alpha.1 is a pre-release
+      - run: |
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" kelp-* --draft --verify-tag $pre --title "$GITHUB_REF_NAME" --notes "What changed is in CHANGELOG.md, in each archive." --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
