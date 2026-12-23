@@ -296,8 +296,12 @@ fn keep_original(dir: &Path, top: &Path, f: &[u8]) -> Option<u32> {
     let m = std::fs::symlink_metadata(&from).ok().filter(|m| m.is_file())?;
     let to = at(dir, f);
     if std::fs::create_dir_all(to.parent()?).is_ok() {
-        // git and remove_file unlink the file, so a second link to it costs nothing and stays as it is
-        let _ = std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(|_| ()));
+        // a copy and not a second link: when git cannot replace the file, a later
+        // edit would change both. One that is there is of a try before this one, and stays.
+        let tmp = to.with_file_name(format!(".kelp-{}.tmp", std::process::id()));
+        if to.symlink_metadata().is_err() && std::fs::copy(&from, &tmp).and_then(|_| std::fs::rename(&tmp, &to)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     Some(m.permissions().mode() & 0o777)
 }
@@ -588,6 +592,22 @@ mod tests {
         assert_eq!((read("a.nb").as_str(), read("crlf").as_str(), read("env").as_str(), read(":!y").as_str()), ("two\noutput PRECIOUS\n", "two\r\n", "two\n", "odd\n"));
         assert_eq!((mode("env"), mode("new"), read("sub/uncommitted").as_str()), (0o600, 0o640, "work\n"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_kept_original_is_its_own_file_and_is_kept_once() {
+        let d = std::env::temp_dir().join(format!("kelp-cp-original-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("top/sub")).unwrap();
+        let (top, kept) = (d.join("top"), d.join("kept"));
+        std::fs::write(top.join("sub/f"), "PRECIOUS").unwrap();
+        // git could not replace the file, and the undo is tried again
+        super::keep_original(&kept, &top, b"sub/f");
+        super::keep_original(&kept, &top, b"sub/f");
+        assert_eq!(std::fs::read_to_string(top.join("sub/f")).unwrap(), "PRECIOUS");
+        std::fs::write(top.join("sub/f"), "newer").unwrap();
+        assert_eq!(std::fs::read_to_string(kept.join("sub/f")).unwrap(), "PRECIOUS");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

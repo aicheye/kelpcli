@@ -99,6 +99,8 @@ impl App {
             KeyCode::Char('f') if ctrl => Act::Find,
             KeyCode::Char('l') if ctrl => Act::GoTo,
             KeyCode::Char('z') if ctrl => Act::Undo,
+            // ctrl+s from habit must not unstage the file; some terminals send ctrl+h for backspace
+            KeyCode::Char(c) if ctrl && c != 'h' => return Ok(()),
             KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => Act::Open,
             KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => Act::Up,
             KeyCode::Char('o') => Act::OpenSystem,

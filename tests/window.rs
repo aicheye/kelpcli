@@ -497,7 +497,8 @@ fn odd_names_and_renames_are_staged_whole() {
     assert_eq!(std::fs::read_to_string(w.dir.join("repo/notes.md")).unwrap(), "mine\n");
     git(&w.dir, &["reset", "-q", "--hard"]);
     git(&w.dir, &["mv", "old.txt", "new.txt"]);
-    w.see("new.txt");
+    // not only "new.txt", which shows for a moment before git has the new name in its index
+    w.see("old.txt → new.txt");
     w.press("ga");
     w.wait("rename unstaged whole", |w| staged(w).is_empty());
     git(&w.dir, &["add", "-A"]);
@@ -705,7 +706,7 @@ fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
     let mut w = Window::open(d, &[], &[]);
     w.see("Merging, 2 conflicts");
     w.press("2");
-    w.see("One side deleted this file");
+    w.see("Deleted or renamed on one side");
     // delete it, and say so
     std::fs::remove_file(w.dir.join("repo/gone.txt")).unwrap();
     w.press("gjs");
@@ -720,5 +721,25 @@ fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
     w.see("Staged a.txt");
     assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
     assert!(git(&w.dir, &["ls-files", "-u"]).is_empty());
+    // ctrl+s from habit in Files leaves it staged
+    w.press("1");
+    w.see("1 Files");
+    std::thread::sleep(Duration::from_millis(300));
+    w.press("\u{13}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
+    // a merge does not go on without changes that are not staged, unless told to
+    write(&w.dir, "a.txt", "one more edit\n");
+    w.press("2");
+    w.see("one more edit");
+    // ctrl+s, ctrl+a and ctrl+u
+    w.press("\u{13}\u{1}\u{15}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
+    w.press("C");
+    w.see("Continue without these changes?");
+    w.press("\u{1b}");
+    w.wait("closed question", |w| !w.text().contains("Continue without"));
+    assert!(w.dir.join("repo/.git/MERGE_HEAD").exists());
     w.quit();
 }

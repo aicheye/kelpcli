@@ -647,6 +647,10 @@ impl App {
                 }
                 // a merge or rebase with its conflicts resolved has its message already
                 if self.state.op.is_some() {
+                    let left = git::git(&["diff", "--name-only", "-z", "--ignore-submodules=dirty"])?.split_terminator('\0').count();
+                    if left > 0 && !confirmed {
+                        return ask(self, format!("{} not staged. Continue without these changes?", if left == 1 { "1 changed file is".into() } else { format!("{left} changed files are") }), a);
+                    }
                     return self.run_act(Act::Continue, false);
                 }
                 let all = self.state.staged == 0;

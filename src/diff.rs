@@ -1389,7 +1389,7 @@ impl Diff {
                     let file = &self.files[f];
                     let text = match (file.status, file.binary) {
                         ('U', _) if file.section == Section::Commit => "Changed on both sides of a merge; the combined diff is not shown",
-                        ('U', _) if file.half_deleted() => "One side deleted this file, the other changed it. Keep or delete it, then mark it resolved (s)",
+                        ('U', _) if file.half_deleted() => "Deleted or renamed on one side, changed on the other. Keep or delete it, then mark it resolved (s)",
                         ('U', _) if self.unmarked.contains(&file.path) => "No conflict markers are left in the file: mark it resolved (s)",
                         ('U', _) => "Conflict: fix it in your editor (e), then mark it resolved (s)",
                         (_, true) => "Binary file, not shown",
