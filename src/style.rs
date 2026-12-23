@@ -85,7 +85,8 @@ pub fn mark_cells(mark: u8) -> [(&'static str, Color); 2] {
 /// Nothing is drawn when all the lines fit: there is nothing to scroll.
 /// `hot`: the mouse is on it.
 pub fn scrollbar(buf: &mut ratatui::buffer::Buffer, (x, y): (u16, u16), h: usize, n: usize, top: usize, marks: &[u8], hot: bool) {
-    if n <= h || h == 0 {
+    // in a tiny window the bar can be past the edge
+    if n <= h || h == 0 || !buf.area.contains((x, y).into()) || !buf.area.contains((x, y + h as u16 - 1).into()) {
         return;
     }
     // the lighter part keeps one length while it moves, and reaches both ends

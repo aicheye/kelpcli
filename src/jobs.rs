@@ -26,6 +26,14 @@ impl Job {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut cmd = if program == "git" { crate::git::cmd() } else { Command::new(program) };
+            // without a terminal of its own, ssh fails with a message; it would
+            // otherwise ask for a passphrase in the middle of the window
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                    let _ = rustix::process::setsid();
+                    Ok(())
+                });
+            }
             let out = cmd
                 .args(&args)
                 .env("GIT_TERMINAL_PROMPT", "0")
@@ -68,6 +76,10 @@ fn summary(text: &str, failed: bool) -> String {
     if failed {
         // kelp's own commands start their error with a capital
         let text = &text.replace("\nError: ", "\nerror: ");
+        // git's own error after these says only that it could not read from the remote
+        if let Some(l) = text.lines().find(|l| l.contains("Host key verification failed") || l.contains("Permission denied (")) {
+            return format!("ssh: {}. If it needs an answer, such as a passphrase, run git fetch once in a terminal", l.trim().trim_end_matches('.'));
+        }
         let line = crate::git::error_line(text).or(at(&|l| l.starts_with("hint:"))).or(last);
         return line.map_or(String::new(), |i| crate::git::sentence(text, i));
     }

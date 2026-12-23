@@ -2,6 +2,7 @@
 //! menu all run an `Act`. Git work goes through the git command; slow
 //! commands run as background jobs.
 use crate::diff::At;
+use crate::undo::GitUndo;
 use crate::git::{self, Section};
 use crate::jobs::Job;
 use crate::picker::{item, Item, Picker};
@@ -572,10 +573,10 @@ impl App {
                 return Ok(());
             }
             Act::Stage | Act::StageFile => {
-                self.save_index("stage");
-                self.stage(matches!(a, Act::StageFile))?
+                let whole = matches!(a, Act::StageFile);
+                self.change_index("stage", |app| app.stage(whole))?
             }
-            Act::Undo => self.git_undo()?,
+            Act::Undo => self.files_act(a, confirmed)?,
             Act::Mark => {
                 // v starts or ends a selection of lines
                 self.diff.anchor = if self.diff.anchor.is_some() { None } else { Some(self.diff.cursor) };
@@ -601,6 +602,7 @@ impl App {
                 match file.section {
                     Section::Staged => bail!("This is staged: unstage it first with s"),
                     Section::Conflicts => bail!("To drop the whole merge, use Abort in the command palette (ctrl+p)"),
+                    _ if file.submodule() => bail!("{} is a submodule: open it in Files to discard what changed in it", file.path),
                     Section::Commit if h.is_none() && lines.is_none() => bail!("Put the cursor on a hunk to revert it, or select lines with v"),
                     _ => {}
                 }
@@ -617,28 +619,27 @@ impl App {
                     let place = if revert { " in your files" } else { "" };
                     return ask(self, format!("{verb} {what} {}{place}?", file.path), a);
                 }
-                // keep the file as it was, so u can bring the changes back
-                let before = Kept::read(&file.path);
-                self.push_git_undo(GitUndo::Files(vec![(file.path.clone(), before)], verb.to_lowercase()));
-                let file = &self.diff.files[f];
-                match (file.status, h, &lines) {
-                    (_, _, Some((_, sel))) => git::apply(&file.patch_lines(sel, true), &["-R"])?,
-                    ('?', _, None) => std::fs::remove_file(&file.path)?,
-                    (_, Some(h), None) => git::apply(&file.patch(h, true), &["-R"])?,
-                    (_, None, None) => git::run(&["restore", "--", &file.path])?,
-                }
+                let path = file.path.clone();
+                self.change_file(&path, &verb.to_lowercase(), |app| {
+                    let file = &app.diff.files[f];
+                    match (file.status, h, &lines) {
+                        (_, _, Some((_, sel))) => git::apply(&file.patch_lines(sel, true), &["-R"]),
+                        ('?', _, None) => Ok(std::fs::remove_file(&file.path)?),
+                        (_, Some(h), None) => git::apply(&file.patch(h, true), &["-R"]),
+                        (_, None, None) => git::run(&["restore", "--", &file.path]),
+                    }
+                })?;
                 self.diff.anchor = None;
                 self.diff.visual = false;
                 let done = if revert { "Reverted in" } else { "Discarded changes to" };
                 self.toast(format!("{done} {}; ctrl+z undoes it", self.diff.files[f].path), false);
             }
             Act::StageAll => {
-                self.save_index("stage all");
-                git::run(&["add", "-A"])?
+                self.change_index("stage all", |_| git::run(&["add", "-A"]))?
             }
             Act::UnstageAll => {
-                self.save_index("unstage all");
-                git::run(&["reset", "-q"])?
+                // with a path, because without one git forgets a merge that is in progress
+                self.change_index("unstage all", |_| git::run(&["reset", "-q", "--", "."]))?
             }
             Act::Commit => {
                 if self.state.conflicts > 0 {
@@ -646,6 +647,10 @@ impl App {
                 }
                 // a merge or rebase with its conflicts resolved has its message already
                 if self.state.op.is_some() {
+                    let left = git::git(&["diff", "--name-only", "-z", "--ignore-submodules=dirty"])?.split_terminator('\0').count();
+                    if left > 0 && !confirmed {
+                        return ask(self, format!("{} not staged. Continue without these changes?", if left == 1 { "1 changed file is".into() } else { format!("{left} changed files are") }), a);
+                    }
                     return self.run_act(Act::Continue, false);
                 }
                 let all = self.state.staged == 0;
@@ -945,13 +950,7 @@ impl App {
                 if !old.status.success() {
                     bail!("{then} is not in {short}");
                 }
-                // keep the file as it is, so u can bring it back
-                self.push_git_undo(GitUndo::Files(vec![(now.clone(), Kept::read(now))], "restore".into()));
-                // the file may be gone, and its folder with it
-                if let Some(dir) = std::path::Path::new(now).parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir)?;
-                }
-                crate::disk::save(std::path::Path::new(now), &old.stdout)?;
+                self.change_file(now, "restore", |_| Ok(crate::disk::save(std::path::Path::new(now), &old.stdout)?))?;
                 self.toast(format!("{now} is as it was in {short}. ctrl+z undoes this"), false);
             }
             Act::ShowCommit(c) => self.navigate(git::commit_args(&c))?,
@@ -1290,16 +1289,23 @@ impl App {
         let Some((f, h)) = self.diff.cursor_target() else { bail!("Put the cursor on a file or hunk first") };
         let file = &self.diff.files[f];
         // s works on one hunk; on a file name it takes the first, and a takes the file
+        // a file that became a link is two changes, which git takes only together
+        let whole_file = whole_file || file.submodule() || self.diff.files.iter().filter(|o| o.path == file.path && o.section == file.section).count() > 1;
         let h = if whole_file { None } else { h.or((!file.hunks.is_empty()).then_some(0)) };
         let path = file.path.as_str();
         match (file.section, h) {
             (Section::Commit, _) => bail!("Staging works in the working tree: alt+home"),
-            (Section::Conflicts, _) => git::run(&["add", "--", path])?,
+            (Section::Conflicts, _) => git::run(&["add", "-A", "--", path])?,
             (Section::Changes, _) if file.status == '?' => git::run(&["add", "--", path])?,
             (Section::Changes, Some(h)) => whole_hunks().and_then(|_| git::apply(&file.patch(h, false), &["--cached"]))?,
-            (Section::Changes, None) => git::run(&["add", "-A", "--", path])?,
+            (Section::Changes, None) => {
+                let old = file.renamed_from();
+                let mut args = vec!["add", "-A", "--", path];
+                args.extend(old.as_deref());
+                git::run(&args)?
+            }
             (Section::Staged, Some(h)) => whole_hunks().and_then(|_| git::apply(&file.patch(h, true), &["--cached", "-R"]))?,
-            (Section::Staged, None) => git::run(&["restore", "--staged", "--", path])?,
+            (Section::Staged, None) => git::unstage(path)?,
         }
         Ok(())
     }
@@ -1339,54 +1345,6 @@ fn app_is_files_act(a: &Act) -> bool {
     )
 }
 
-/// A git change that u can take back.
-/// A file as it was on disk: its bytes and mode, or where a link pointed.
-pub enum Kept {
-    File(Vec<u8>, std::fs::Permissions),
-    Link(std::path::PathBuf),
-}
-
-impl Kept {
-    fn read(path: &str) -> Option<Kept> {
-        let m = std::fs::symlink_metadata(path).ok()?;
-        if m.file_type().is_symlink() {
-            return std::fs::read_link(path).ok().map(Kept::Link);
-        }
-        Some(Kept::File(std::fs::read(path).ok()?, m.permissions()))
-    }
-
-    /// Puts `kept` back at `path`. A link that is there now is removed first:
-    /// writing to it would change the file it points to.
-    fn put_back(path: &str, kept: Option<Kept>) -> Result<()> {
-        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        if link || !matches!(kept, Some(Kept::File(..))) {
-            let _ = std::fs::remove_file(path);
-        }
-        match kept {
-            Some(Kept::File(bytes, mode)) => {
-                crate::disk::save(std::path::Path::new(path), &bytes)?;
-                std::fs::set_permissions(path, mode)?;
-            }
-            Some(Kept::Link(to)) => std::os::unix::fs::symlink(to, path)?,
-            None => {}
-        }
-        Ok(())
-    }
-}
-
-pub enum GitUndo {
-    /// the index before a stage or unstage, as a tree
-    Index(String, String),
-    /// files as they were before a discard; None when the file did not exist
-    Files(Vec<(String, Option<Kept>)>, String),
-    /// a deleted note and its replies
-    Notes(Vec<crate::notes::Note>),
-    /// a dropped stash: its commit and its name in the list
-    Stash(String, String),
-    /// the checkpoint of the files as they were before a restore
-    Checkpoint(String),
-}
-
 impl App {
     /// The diff of one file in commit `c`, with its name for the top bar.
     pub fn commit_file_args(&mut self, c: &git::Commit) -> Vec<String> {
@@ -1408,63 +1366,11 @@ impl App {
         self.labels.insert(args.clone(), name);
         args
     }
-
-    /// Records the index, so u can undo the stage that follows.
-    pub fn save_index(&mut self, what: &str) {
-        if let Ok(tree) = git::git(&["write-tree"]) {
-            self.push_git_undo(GitUndo::Index(tree.trim().to_string(), what.into()));
-        }
-    }
-
-    pub fn push_git_undo(&mut self, u: GitUndo) {
-        self.git_undos.push(u);
-        self.undo_order.push(true);
-    }
-
-    pub fn push_undo(&mut self, u: crate::files::Undo) {
-        self.undo.push(u);
-        self.undo_order.push(false);
-    }
-
-    pub fn git_undo(&mut self) -> Result<()> {
-        let Some(u) = self.git_undos.pop() else { bail!("Nothing to undo") };
-        if let Some(i) = self.undo_order.iter().rposition(|g| *g) {
-            self.undo_order.remove(i);
-        }
-        let what = match u {
-            GitUndo::Index(tree, what) => {
-                git::run(&["read-tree", &tree])?;
-                what
-            }
-            GitUndo::Files(files, what) => {
-                for (path, kept) in files {
-                    Kept::put_back(&path, kept)?;
-                }
-                what
-            }
-            GitUndo::Notes(notes) => {
-                self.store.restore(notes)?;
-                self.diff.set_notes(self.store.notes.clone());
-                "deleting the note".into()
-            }
-            GitUndo::Stash(hash, name) => {
-                git::run(&["stash", "store", "-m", &name, &hash])?;
-                "dropping the stash".into()
-            }
-            GitUndo::Checkpoint(c) => {
-                crate::checkpoints::restore(std::path::Path::new("."), &c)?;
-                self.browse.load();
-                "the restore: your files are back".into()
-            }
-        };
-        self.toast(format!("Undid {what}"), false);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Kept;
+    use crate::undo::Kept;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]

@@ -380,7 +380,7 @@ fn a_tiny_window_and_an_empty_repository_do_not_crash() {
     let d = scratch("tiny");
     let mut w = Window::open(d, &["diff"], &[]);
     std::thread::sleep(Duration::from_millis(500));
-    for (rows, cols) in [(1, 1), (2, 5), (3, 10), (5, 200), (60, 4), (36, 120)] {
+    for (rows, cols) in [(1, 1), (2, 5), (3, 10), (5, 200), (4, 20), (60, 20), (36, 120)] {
         w._pty.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         for keys in ["1", "2", "3", "?", "\u{1b}", "K", "\u{1b}", "C", "\u{1b}", "sadvR+-w"] {
             w.press(keys);
@@ -390,5 +390,348 @@ fn a_tiny_window_and_an_empty_repository_do_not_crash() {
         w.press("\u{1b}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    w.quit();
+}
+
+fn staged(w: &Window) -> String {
+    git(&w.dir, &["diff", "--cached", "--name-status"])
+}
+
+#[test]
+fn undo_after_a_commit_or_a_change_by_another_program_loses_nothing() {
+    let d = scratch("undo");
+    write(&d, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&d, "b.txt", "b\n");
+    commit(&d);
+    write(&d, "a.txt", "1\n2 agent\n3\n4\n5\n6\n7\n8\n9\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("2 agent");
+    w.press("a");
+    w.wait("staged file", |w| staged(w) == "M\ta.txt\n");
+    git(&w.dir, &["commit", "-q", "-m", "second"]);
+    w.see("second");
+    w.press("\u{1a}");
+    w.see("cannot undo it");
+    assert_eq!(staged(&w), "");
+    // discard, and an agent changes another line before the undo: both stay
+    write(&w.dir, "a.txt", "1\n2 again\n3\n4\n5\n6\n7\n8\n9\n");
+    w.see("2 again");
+    w.press("d");
+    w.see("Discard");
+    w.press("\r");
+    let read = |w: &Window| std::fs::read_to_string(w.dir.join("repo/a.txt")).unwrap();
+    w.wait("discarded change", |w| read(w).contains("2 agent"));
+    // the message comes once kelp has noted what the discard left behind
+    w.see("Discarded changes to");
+    write(&w.dir, "a.txt", "1\n2 agent\n3\n4\n5\n6\n7\n8\n9 newer\n");
+    w.see("9 newer");
+    w.press("\u{1a}");
+    w.wait("both changes", |w| read(w) == "1\n2 again\n3\n4\n5\n6\n7\n8\n9 newer\n");
+    // the same line changed: it asks, and esc leaves the file
+    w.see("2 again");
+    w.press("gd");
+    w.see("Discard");
+    w.press("\r");
+    w.wait("discarded change", |w| !read(w).contains("2 again"));
+    w.see("Discarded changes to");
+    write(&w.dir, "a.txt", "1\n2 other\n3\n4\n5\n6\n7\n8\n9\n");
+    w.see("2 other");
+    w.press("\u{1a}");
+    w.see("lose the newer changes?");
+    w.press("\u{1b}");
+    w.wait("closed question", |w| !w.text().contains("lose the newer"));
+    assert!(read(&w).contains("2 other"));
+    w.quit();
+}
+
+#[test]
+fn undo_in_a_merge_keeps_the_merge() {
+    let d = scratch("undomerge");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "-b", "other"]);
+    write(&d, "a.txt", "theirs\n");
+    write(&d, "n.txt", "new there\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "main"]);
+    write(&d, "a.txt", "ours\n");
+    commit(&d);
+    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("Merging, 1 conflict");
+    write(&w.dir, "a.txt", "both\n");
+    w.see("No conflict markers are left");
+    w.press("gjs");
+    w.wait("resolved file", |w| git(&w.dir, &["ls-files", "-u"]).is_empty());
+    w.press("\u{1a}");
+    w.wait("conflict again", |w| git(&w.dir, &["ls-files", "-u"]).lines().count() == 3);
+    assert!(staged(&w).contains("A\tn.txt"), "{}", staged(&w));
+    // unstaging everything does not end the merge
+    w.press("?");
+    w.see("Type a command");
+    w.press("Unstage all\r");
+    w.wait("nothing staged", |w| staged(w).is_empty());
+    assert!(w.dir.join("repo/.git/MERGE_HEAD").exists());
+    w.press("\u{1a}");
+    w.wait("staged again", |w| staged(w).contains("A\tn.txt"));
+    w.quit();
+}
+
+#[test]
+fn odd_names_and_renames_are_staged_whole() {
+    let d = scratch("names");
+    std::fs::create_dir_all(d.join("repo/plan b")).unwrap();
+    write(&d, "plan b/notes.md", "in the folder\n");
+    write(&d, "notes.md", "at the top\n");
+    write(&d, "old.txt", "a file to rename\nwith two lines\n");
+    commit(&d);
+    write(&d, "plan b/notes.md", "changed in the folder\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("changed in the folder");
+    write(&w.dir, "notes.md", "mine\n");
+    w.see("mine");
+    git(&w.dir, &["add", "notes.md"]);
+    w.see("Staged 1 file");
+    // the last file: the one in the folder
+    w.press("Gd");
+    w.see("plan b/notes.md?");
+    w.press("\r");
+    w.wait("discarded change", |w| git(&w.dir, &["diff", "--name-only"]).is_empty());
+    assert_eq!(std::fs::read_to_string(w.dir.join("repo/notes.md")).unwrap(), "mine\n");
+    git(&w.dir, &["reset", "-q", "--hard"]);
+    git(&w.dir, &["mv", "old.txt", "new.txt"]);
+    // not only "new.txt", which shows for a moment before git has the new name in its index
+    w.see("old.txt → new.txt");
+    w.press("ga");
+    w.wait("rename unstaged whole", |w| staged(w).is_empty());
+    git(&w.dir, &["add", "-A"]);
+    git(&w.dir, &["commit", "-q", "-m", "renamed"]);
+    // lines of a new file whose name has a tab
+    write(&w.dir, "tab\there.txt", "first line\nsecond line\n");
+    w.see("second line");
+    w.press("gjjvs");
+    w.wait("staged line", |w| git(&w.dir, &["diff", "--cached", "--numstat"]).starts_with("1\t0\t"));
+    w.quit();
+}
+
+#[test]
+fn a_file_is_unstaged_before_the_first_commit() {
+    let d = scratch("unborn");
+    write(&d, "a.txt", "one\n");
+    git(&d, &["add", "a.txt"]);
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("Staged 1 file");
+    w.press("ga");
+    w.wait("unstaged file", |w| git(&w.dir, &["ls-files"]).is_empty());
+    w.press("\u{1a}");
+    w.wait("staged again", |w| git(&w.dir, &["ls-files"]) == "a.txt\n");
+    w.quit();
+}
+
+#[test]
+fn a_hunk_leaves_the_mode_alone_and_ssh_does_not_ask_in_the_window() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("mode");
+    let text = |a: &str, b: &str| format!("{a}\n{}{b}\n", "same\n".repeat(20));
+    write(&d, "run.sh", &text("one", "two"));
+    commit(&d);
+    write(&d, "run.sh", &text("ONE", "TWO"));
+    let file = d.join("repo/run.sh");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // stands for ssh with a key that has a passphrase
+    std::fs::write(d.join("ssh"), "#!/bin/sh\nif (echo passphrase? > /dev/tty) 2>/dev/null; then read x < /dev/tty; fi\necho 'git@host: Permission denied (publickey).' >&2\nexit 255\n").unwrap();
+    std::fs::set_permissions(d.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&d, &["remote", "add", "origin", "git@host:x.git"]);
+    let ssh = d.join("ssh").to_str().unwrap().to_string();
+    let mut w = Window::open(d, &["diff"], &[("GIT_SSH", &ssh)]);
+    w.see("ONE");
+    w.press("gjjd");
+    w.see("this hunk");
+    w.press("\r");
+    w.wait("discarded hunk", |_| std::fs::read_to_string(&file).unwrap() == text("one", "TWO"));
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    w.press("P");
+    w.see("run git fetch once in a terminal");
+    assert!(!w.text().contains("passphrase?"));
+    w.quit();
+}
+
+#[test]
+fn undo_stays_in_its_repository() {
+    let d = scratch("tworepos");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    git(&d, &["clone", "-q", ".", "../second"]);
+    write(&d, "a.txt", "work here\n");
+    std::fs::write(d.join("second/a.txt"), "work there\n").unwrap();
+    let second = d.join("second").to_str().unwrap().to_string();
+    let first = d.join("repo").to_str().unwrap().to_string();
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("work here");
+    w.press("d");
+    w.see("Discard");
+    w.press("\r");
+    let read = |w: &Window, r: &str| std::fs::read_to_string(w.dir.join(r).join("a.txt")).unwrap();
+    w.wait("discarded change", |w| read(w, "repo") == "one\n");
+    let go = |w: &Window, to: &str| {
+        // ctrl+l on Files asks for a folder
+        w.press("1\u{c}");
+        w.see("Go to");
+        w.press(&"\u{7f}".repeat(200));
+        w.press(to);
+        w.press("\r");
+        std::thread::sleep(Duration::from_millis(500));
+        w.press("2");
+    };
+    go(&w, &second);
+    w.see("work there");
+    w.press("\u{1a}");
+    w.see("Nothing to undo here");
+    assert_eq!(read(&w, "second"), "work there\n");
+    go(&w, &first);
+    w.wait("first repository", |w| w.text().contains("~/repo") && !w.text().contains("work there"));
+    w.press("\u{1a}");
+    w.wait("undone discard", |w| read(w, "repo") == "work here\n");
+    w.quit();
+}
+
+#[test]
+fn links_submodules_and_hidden_new_files() {
+    let d = scratch("kinds");
+    write(&d, "file", "text\n");
+    commit(&d);
+    git(&d, &["init", "-q", "../lib"]);
+    git(&d, &["-C", "../lib", "commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&d, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../lib", "sub"]);
+    git(&d, &["commit", "-q", "-m", "with sub"]);
+    git(&d, &["-C", "sub", "commit", "-q", "--allow-empty", "-m", "two"]);
+    git(&d, &["config", "status.showUntrackedFiles", "no"]);
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("Subproject commit");
+    w.press("Gd");
+    w.see("sub is a submodule");
+    w.press("s");
+    w.wait("staged submodule", |w| staged(w) == "M\tsub\n");
+    git(&w.dir, &["commit", "-q", "-m", "moved sub"]);
+    // a file becomes a link: both halves are staged together
+    std::fs::remove_file(w.dir.join("repo/file")).unwrap();
+    std::os::unix::fs::symlink("sub", w.dir.join("repo/file")).unwrap();
+    w.see("+ sub");
+    w.press("Gs");
+    w.wait("staged link", |w| staged(w) == "T\tfile\n");
+    git(&w.dir, &["commit", "-q", "-m", "a link"]);
+    w.see("No changes");
+    write(&w.dir, "new.txt", "only a new file\n");
+    w.see("only a new file");
+    w.press("C");
+    w.see("tab: description");
+    w.press("\u{1b}");
+    w.wait("closed box", |w| !w.text().contains("tab: description"));
+    // a long list in a window one row high or one column wide
+    for (rows, cols) in [(1, 120), (36, 1), (4, 120), (36, 20), (4, 20), (36, 120)] {
+        w._pty.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        w.press("?");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(w.child.try_wait().unwrap().is_none(), "it ended at {rows} rows and {cols} columns");
+        w.press("\u{1b}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    w.quit();
+}
+
+#[test]
+fn a_failed_undo_can_be_tried_again_and_the_newest_step_goes_first() {
+    let d = scratch("retry");
+    write(&d, "i.txt", "one\n");
+    write(&d, "j.txt", "a file to rename\n");
+    commit(&d);
+    write(&d, "i.txt", "two\n");
+    write(&d, "zdraft", "precious text\n");
+    let mut w = Window::open(d, &["diff"], &[]);
+    w.see("precious text");
+    let file = w.dir.join("repo/zdraft");
+    w.press("Gd");
+    w.see("Discard");
+    w.press("\r");
+    w.wait("discarded file", |_| !file.exists());
+    std::fs::create_dir(&file).unwrap();
+    w.press("\u{1a}");
+    w.see("directory");
+    std::fs::remove_dir(&file).unwrap();
+    w.press("\u{1a}");
+    w.wait("the draft", |_| std::fs::read_to_string(&file).is_ok_and(|t| t == "precious text\n"));
+    // git's lock stands for a git command that runs at the same time
+    w.see("precious text");
+    w.press("ga");
+    w.wait("staged file", |w| staged(w) == "M\ti.txt\n");
+    let lock = w.dir.join("repo/.git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    w.press("\u{1a}");
+    w.see("Another git command");
+    std::fs::remove_file(&lock).unwrap();
+    // a rename in Files is newer than the stage: it is undone first, from Changes too
+    w.press("1");
+    w.see("j.txt");
+    w.press("/j.txt\r");
+    std::thread::sleep(Duration::from_millis(300));
+    w.press("r");
+    w.see("Rename");
+    w.press("k\r");
+    let at = |w: &Window, f: &str| w.dir.join("repo").join(f).exists();
+    w.wait("renamed file", |w| !at(w, "j.txt"));
+    w.press("2");
+    w.see("Staged 1 file");
+    w.press("\u{1a}");
+    w.wait("name from before", |w| at(w, "j.txt"));
+    assert_eq!(staged(&w), "M\ti.txt\n");
+    w.press("\u{1a}");
+    w.wait("undone stage", |w| staged(w).is_empty());
+    w.quit();
+}
+
+#[test]
+fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
+    let d = scratch("sides");
+    write(&d, "a.txt", "one\n");
+    write(&d, "gone.txt", "one\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "-b", "other"]);
+    write(&d, "a.txt", "theirs\n");
+    write(&d, "gone.txt", "changed there\n");
+    commit(&d);
+    git(&d, &["checkout", "-q", "main"]);
+    write(&d, "a.txt", "ours\n");
+    git(&d, &["rm", "-q", "gone.txt"]);
+    commit(&d);
+    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    write(&d, "a.txt", "ours and theirs\n");
+    let mut w = Window::open(d, &[], &[]);
+    w.see("Merging, 2 conflicts");
+    w.press("2");
+    w.see("Deleted or renamed on one side");
+    // delete it, and say so
+    std::fs::remove_file(w.dir.join("repo/gone.txt")).unwrap();
+    w.press("gjs");
+    w.wait("resolved deletion", |w| !git(&w.dir, &["ls-files", "-u"]).contains("gone.txt"));
+    w.see("1 conflict");
+    w.see("No conflict markers are left");
+    w.press("gje");
+    w.see("ours and theirs");
+    w.press("\u{1b}");
+    w.see("READ");
+    w.press("s");
+    w.see("Staged a.txt");
+    assert_eq!(git(&w.dir, &["show", ":a.txt"]), "ours and theirs\n");
+    assert!(git(&w.dir, &["ls-files", "-u"]).is_empty());
+    // a merge does not go on without changes that are not staged, unless told to
+    write(&w.dir, "a.txt", "one more edit\n");
+    w.press("2");
+    w.see("one more edit");
+    w.press("C");
+    w.see("Continue without these changes?");
+    w.press("\u{1b}");
+    w.wait("closed question", |w| !w.text().contains("Continue without"));
+    assert!(w.dir.join("repo/.git/MERGE_HEAD").exists());
     w.quit();
 }
