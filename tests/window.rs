@@ -421,6 +421,8 @@ fn undo_after_a_commit_or_a_change_by_another_program_loses_nothing() {
     w.press("\r");
     let read = |w: &Window| std::fs::read_to_string(w.dir.join("repo/a.txt")).unwrap();
     w.wait("discarded change", |w| read(w).contains("2 agent"));
+    // the message comes once kelp has noted what the discard left behind
+    w.see("Discarded changes to");
     write(&w.dir, "a.txt", "1\n2 agent\n3\n4\n5\n6\n7\n8\n9 newer\n");
     w.see("9 newer");
     w.press("\u{1a}");
@@ -431,6 +433,7 @@ fn undo_after_a_commit_or_a_change_by_another_program_loses_nothing() {
     w.see("Discard");
     w.press("\r");
     w.wait("discarded change", |w| !read(w).contains("2 again"));
+    w.see("Discarded changes to");
     write(&w.dir, "a.txt", "1\n2 other\n3\n4\n5\n6\n7\n8\n9\n");
     w.see("2 other");
     w.press("\u{1a}");
