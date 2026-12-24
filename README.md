@@ -1,6 +1,6 @@
 # kelp
 
-**Terminal workspace: file browser, diff viewer, git client, text editor.**
+Terminal workspace for humans and agents: file browser, diff viewer, git client, text editor.
 
 ![Kelp showing a diff, with the changed files and recent commits beside it](docs/diff.png)
 
