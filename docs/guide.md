@@ -1,6 +1,6 @@
 # Kelp guide
 
-**Only remember one key: `?`** It lists everything you can do where you are,
+Only remember one key: `?`. It lists everything you can do where you are,
 with the key for it. Type a few letters to filter the list, or to find a file by
 name, then press `enter`. While you type in the editor, use `ctrl+p` instead.
 
