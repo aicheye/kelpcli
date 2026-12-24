@@ -58,12 +58,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       # v0.2.0-alpha.1 is a pre-release
       - run: |
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
-          gh release create "$GITHUB_REF_NAME" kelp-* --draft --verify-tag $pre --title "$GITHUB_REF_NAME" --notes "What changed is in CHANGELOG.md, in each archive." --repo "$GITHUB_REPOSITORY"
+          # the notes are this version's section of the changelog
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v);next} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md says nothing about $GITHUB_REF_NAME"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" kelp-* --draft --verify-tag $pre --title "$GITHUB_REF_NAME" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
