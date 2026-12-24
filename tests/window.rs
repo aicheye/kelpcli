@@ -316,6 +316,29 @@ fn an_edited_file_is_saved_as_it_was_otherwise() {
 }
 
 #[test]
+fn staged_changes_are_marked_in_the_editor() {
+    let d = scratch("staged-marks");
+    write(&d, "a.txt", "one\ntwo\nthree\nfour\n");
+    commit(&d);
+    write(&d, "a.txt", "one\nTWO\nthree\nfour\n");
+    git(&d, &["add", "a.txt"]);
+    let mut w = Window::open(d, &[], &[]);
+    w.see("TWO");
+    w.press("e");
+    w.see("1 line changed");
+    w.press("\u{1b}");
+    w.see("READ");
+    w.quit();
+    // renamed too: only the changed line is marked, not the whole file
+    git(&w.dir, &["mv", "a.txt", "b.txt"]);
+    let mut w = Window::open(std::mem::take(&mut w.dir), &["b.txt"], &[]);
+    w.see("1 line changed");
+    w.press("\u{1b}");
+    w.see("READ");
+    w.quit();
+}
+
+#[test]
 fn a_checkpoint_is_restored_and_the_restore_undone() {
     let d = scratch("restore");
     write(&d, "a.txt", "one\n");

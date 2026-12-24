@@ -90,7 +90,7 @@ pub struct Editor {
     top: usize,
     left: usize,
     colours: crate::syntax::Incremental,
-    /// the file as staged in git, for the change marks; None outside git
+    /// the file in the last commit, for the change marks; None outside git
     base: Option<Vec<String>>,
     mark: Vec<u8>,
     marked: Vec<String>,
@@ -918,7 +918,7 @@ impl Editor {
         self.blame.as_ref()?.lines.get(self.ta.cursor().0).filter(|b| !b.hash.is_empty())
     }
 
-    /// Marks for the gutter from the file as staged in git: 1 added,
+    /// Marks for the gutter from the file in the last commit: 1 added,
     /// 2 changed, 3 lines removed below. Made again only after edits.
     fn marks(&mut self) {
         let Some(base) = &self.base else { return };
@@ -1124,8 +1124,6 @@ pub fn is_text(path: &std::path::Path) -> bool {
     !buf[..n].contains(&0)
 }
 
-/// The file as staged in git (the index), or None outside git. A new file
-/// has an empty base, so every line shows as added.
 /// The lines of `git blame --line-porcelain`: a header per line of the file
 /// ("<hash> <line then> <line now>"), its fields, then the line after a tab.
 fn parse_blame(out: &str) -> Vec<BlameLine> {
@@ -1149,18 +1147,26 @@ fn parse_blame(out: &str) -> Vec<BlameLine> {
     lines
 }
 
+/// The file in the last commit, or None outside git. A new file is empty
+/// there, and a renamed one is read under its old name.
 pub fn git_base(path: &std::path::Path) -> Option<Vec<String>> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let inside = crate::git::cmd().arg("-C").arg(dir).args(["rev-parse", "--is-inside-work-tree"]).output().ok()?;
-    if !inside.status.success() {
-        return None;
-    }
-    let out = crate::git::cmd().arg("-C").arg(dir).args(["show", &format!(":./{name}")]).env("GIT_OPTIONAL_LOCKS", "0").output().ok()?;
-    if !out.status.success() {
-        return Some(vec![]);
-    }
-    Some(split(&decode(&out.stdout).0).0)
+    let git = |args: &[&str]| {
+        let out = crate::git::cmd().arg("-C").arg(dir).args(args).env("GIT_OPTIONAL_LOCKS", "0").output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let prefix = decode(&git(&["rev-parse", "--show-prefix"])?).0;
+    let old = git(&["show", &format!("HEAD:./{name}")]).or_else(|| {
+        let moved = git(&["diff", "HEAD", "-M", "--no-relative", "--no-ext-diff", "--diff-filter=R", "--name-status", "-z"])?;
+        let moved = decode(&moved).0;
+        // each rename is three parts: a score, the old name and the new one
+        let parts: Vec<&str> = moved.split('\0').collect();
+        let here = format!("{}{name}", prefix.trim_end_matches('\n'));
+        let from = parts.as_chunks::<3>().0.iter().find(|p| p[2] == here)?[1];
+        git(&["show", &format!("HEAD:{from}")])
+    });
+    Some(old.map_or(vec![], |b| split(&decode(&b).0).0))
 }
 
 #[cfg(test)]
