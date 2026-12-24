@@ -100,6 +100,7 @@ such as `fix(editor): keep the cursor in place`.
 To release, add the version to `CHANGELOG.md`, then push a signed tag that matches
 the version in `Cargo.toml`, such as `git tag -s v0.1.0 -m v0.1.0`.
 GitHub then builds the binaries into a draft release, with the changelog as its text.
+Publishing that draft also publishes the crate to crates.io, unless it is a pre-release.
 
 ## More
 
