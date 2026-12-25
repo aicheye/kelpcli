@@ -247,6 +247,8 @@ pub enum InputKind {
     GoTo,
     Find,
     GoLine,
+    /// the name of an untitled file, and what to do once it is saved
+    SaveAs { next: Option<Box<Act>> },
     /// text to look for in all files
     Search,
     /// in the editor: the text to replace, in `rows` when lines were selected
@@ -536,7 +538,8 @@ impl App {
     fn ide_selection(&self) -> Option<ide::Selection> {
         match self.view {
             View::Edit => {
-                let e = self.editor.as_ref()?;
+                // an untitled file has no path to name
+                let e = self.editor.as_ref().filter(|e| !e.untitled)?;
                 let c = e.ta.cursor();
                 let (start, end) = e.ta.selection_range().unwrap_or(((c.0, c.1), (c.0, c.1)));
                 let lines = e.ta.lines();
@@ -609,7 +612,7 @@ impl App {
     fn ide_sync(&mut self) {
         self.share_selection(self.real_selection());
         let sel = self.ide_selection();
-        let open = self.editor.as_ref().map(|e| (e.path.to_string_lossy().into_owned(), e.dirty()));
+        let open = self.editor.as_ref().filter(|e| !e.untitled).map(|e| (e.path.to_string_lossy().into_owned(), e.dirty()));
         let Some(ide) = self.ide.as_mut() else { return };
         ide.update(sel, open);
         let cmds: Vec<ide::Command> = ide.commands.try_iter().collect();
@@ -921,6 +924,18 @@ impl App {
         if let InputKind::Search = inp.kind {
             return self.search(text);
         }
+        if let InputKind::SaveAs { next } = inp.kind {
+            let path = self.create_dir().join(disk::from_tilde(text));
+            if text.ends_with('/') || path.is_dir() {
+                anyhow::bail!("{text} is a folder: type a file name");
+            }
+            // without .. or links in it, the path is the one git and Files use
+            let path = match (path.parent().and_then(|d| d.canonicalize().ok()), path.file_name()) {
+                (Some(dir), Some(name)) => dir.join(name),
+                _ => path,
+            };
+            return self.act(Act::SaveAs(path, next));
+        }
         match inp.kind {
             InputKind::Note { reply_to: Some(id), .. } => {
                 self.store.reply(&id, "user", text)?;
@@ -1053,7 +1068,7 @@ impl App {
                 let needs = match inp.kind {
                     InputKind::Commit { .. } | InputKind::Amend => Some("a commit message"),
                     InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree => Some("a branch name"),
-                    InputKind::Rename | InputKind::Create => Some("a name"),
+                    InputKind::Rename | InputKind::Create | InputKind::SaveAs { .. } => Some("a name"),
                     InputKind::Replace { .. } => Some("the text to replace"),
                     _ => None,
                 };
@@ -1063,7 +1078,7 @@ impl App {
                 }
                 let inp = self.input.take().unwrap();
                 // a name that is refused stays in the box, to be changed and tried again
-                let named = matches!(inp.kind, InputKind::Rename | InputKind::Create | InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree | InputKind::GoTo | InputKind::Search | InputKind::Replace { .. });
+                let named = matches!(inp.kind, InputKind::Rename | InputKind::Create | InputKind::NewBranch { .. } | InputKind::RenameBranch(_) | InputKind::NewWorktree | InputKind::GoTo | InputKind::Search | InputKind::SaveAs { .. } | InputKind::Replace { .. });
                 let back = named.then(|| inp.clone());
                 return match (self.submit(inp), back) {
                     (Err(e), Some(back)) if self.input.is_none() && self.picker.is_none() => {
@@ -1146,11 +1161,9 @@ impl App {
             InputKind::Amend => "Amend last commit: enter keeps this message".into(),
             InputKind::Filter => "Filter".into(),
             InputKind::Create => {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let dir = self.create_dir().display().to_string();
-                let dir = match dir.strip_prefix(&home) { Some(r) if !home.is_empty() => format!("~{r}"), _ => dir };
-                format!("New file in {dir}/ (end with / for a folder)")
+                format!("New file in {}/ (end with / for a folder)", actions::tilde(&self.create_dir().display().to_string()))
             }
+            InputKind::SaveAs { .. } => format!("Save as, in {}/", actions::tilde(&self.create_dir().display().to_string()).trim_end_matches('/')),
             InputKind::Rename => "Rename".into(),
             InputKind::GoTo => "Go to folder".into(),
             InputKind::Find => "Find".into(),
@@ -1215,7 +1228,7 @@ impl App {
                         InputKind::NewBranch { .. } | InputKind::NewWorktree | InputKind::Create => " enter: create | esc: cancel ",
                         InputKind::Rename | InputKind::RenameBranch(_) => " enter: rename | esc: cancel ",
                         InputKind::GoTo => " enter: go | esc: cancel ",
-                        InputKind::Note { .. } => " enter: save | esc: cancel ",
+                        InputKind::Note { .. } | InputKind::SaveAs { .. } => " enter: save | esc: cancel ",
                     },
                     if inp.missed { Style::new().fg(style::del()) } else { style::chrome() },
                 )
@@ -1271,7 +1284,7 @@ impl App {
             View::Files => tilde(self.browse.cwd.display().to_string()),
             View::Changes if !self.in_git => tilde(self.browse.cwd.display().to_string()),
             View::Changes => tilde(st.root.clone()),
-            View::Edit => tilde(self.editor.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default()),
+            View::Edit => self.editor.as_ref().map(|e| if e.untitled { "untitled: ctrl+s names it".into() } else { tilde(e.path.display().to_string()) }).unwrap_or_default(),
         };
         let mut spans = vec![Span::styled(path, Style::new().fg(style::changed()))];
         if self.in_git {
@@ -1684,6 +1697,7 @@ impl App {
             'b' => return self.act(Act::Blame),
             // capitals act on the whole repository, as on the other tabs
             'C' | 'A' | 'P' | 'U' | 'F' | 'B' | 'L' | 'S' | 'K' | 'W' | 'H' | 'R' if self.in_git => return self.act(repo_act(c)),
+            's' if e.untitled => self.toast("Save the file first: ctrl+s", false),
             's' => {
                 let p = e.path.clone();
                 let rel = p.strip_prefix(&self.state.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1997,6 +2011,9 @@ Usage:
   kelp <folder>         browse a folder
   kelp <file>           edit only this file; 1 or 2 shows Files and Changes too.
                         a new name opens an empty file, made on save
+  kelp edit [file]      edit a file, also when a branch or command has its name;
+                        with no file, an untitled one: saving asks for the name
+  kelp +<line>[,<column>] <file>  edit a file from that line on
   kelp <revision>       show changes since a commit or branch, e.g. main or HEAD~3
   kelp diff [args]      show changes; args go to git diff (a commit, a range, --cached)
   kelp note list [--open] [--json]
@@ -2044,8 +2061,34 @@ Agents: after kelp setup, lines you select (v, or in the editor) go with your ne
 once per selection. In Claude Code, /ide and picking kelp also works.
 ";
 
+/// The part of `HELP` about one command: its lines, and the deeper ones that go on from them.
+fn help_for(command: &str) -> String {
+    let mut on = false;
+    let mut out = String::new();
+    for l in HELP.lines().skip_while(|l| *l != "Usage:").take_while(|l| !l.is_empty()) {
+        if let Some(rest) = l.strip_prefix("  kelp ") {
+            on = rest.split(' ').next() == Some(command);
+        }
+        if on {
+            out += &format!("{l}\n");
+        }
+    }
+    out
+}
+
+/// `+12` or `+12,5`, as other editors take it: the line and the column to start at.
+fn start_place(arg: &str) -> Option<(usize, usize)> {
+    let (line, col) = arg.strip_prefix('+')?.split_once(',').unwrap_or((&arg[1..], "1"));
+    Some((line.parse().ok()?, col.parse().ok()?))
+}
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, h, ..] = args.as_slice()
+        && matches!(h.as_str(), "-h" | "--help")
+        && !help_for(cmd).is_empty() {
+            return cli::say(&help_for(cmd));
+        }
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {
             return cli::say(HELP);
@@ -2070,7 +2113,35 @@ fn main() -> Result<()> {
     let mut start = std::env::current_dir()?;
     let mut view = None;
     let mut new_file = None;
-    if args.first().is_some_and(|a| a == "diff") {
+    let mut untitled = false;
+    let named = args.first().is_some_and(|a| a == "edit");
+    if named {
+        args.remove(0);
+    }
+    let place = args.first().and_then(|a| start_place(a));
+    if place.is_some() {
+        args.remove(0);
+    }
+    if named || place.is_some() {
+        match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            [] => untitled = true,
+            [a] if a.starts_with('-') => anyhow::bail!("Unknown option {a}. For a file with this name: kelp edit ./{a}"),
+            [a] => {
+                let p = start.join(a);
+                if p.is_dir() {
+                    anyhow::bail!("{a} is a folder. To browse it: kelp {a}");
+                }
+                if p.exists() {
+                    start = std::fs::canonicalize(p)?;
+                } else {
+                    new_file = Some(p);
+                }
+            }
+            _ => anyhow::bail!("kelp edits one file at a time: kelp edit [file]"),
+        }
+        args.clear();
+        view = Some(View::Files);
+    } else if args.first().is_some_and(|a| a == "diff") {
         args.remove(0);
         view = Some(View::Changes);
     } else if let Some(p) = args.first().map(PathBuf::from).filter(|p| p.exists()) {
@@ -2218,8 +2289,11 @@ fn main() -> Result<()> {
     // with no folder given, open on the changes when there are any
     app.view = view.unwrap_or(if in_git && !app.diff.files.is_empty() { View::Changes } else { View::Files });
     // `kelp <file>` opens the file in the editor
-    app.solo = new_file.is_some() || start.is_file();
-    if let Some(p) = new_file.filter(|_| !start.is_file()) {
+    app.solo = new_file.is_some() || start.is_file() || untitled;
+    if untitled {
+        app.editor = Some(edit::Editor::untitled(&start));
+        app.view = View::Edit;
+    } else if let Some(p) = new_file.filter(|_| !start.is_file()) {
         if let Err(e) = app.run_act(Act::EditFile(p, 1), false) {
             app.toast(format!("{e:#}"), true);
         }
@@ -2227,6 +2301,9 @@ fn main() -> Result<()> {
         && let Err(e) = app.run_act(Act::EditFile(start.clone(), 1), false) {
             app.toast(format!("{e:#}"), true);
         }
+    if let (Some((line, col)), Some(e)) = (place, app.editor.as_mut()) {
+        e.goto_place(line, col);
+    }
     if let Some(e) = config::error() {
         app.toast(format!("The settings are not used. {}", e.split_whitespace().collect::<Vec<_>>().join(" ")), true);
     }

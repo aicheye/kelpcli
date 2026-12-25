@@ -363,4 +363,10 @@ fn mistyped_commands_are_named() {
     assert!(h.fails(&["note", "add", "a.txt:9", "x"]).contains("a.txt has 3 lines"));
     assert!(h.ok(&["--version"]).starts_with("kelp "));
     assert!(h.ok(&["--help"]).contains("kelp config"));
+    // each command has its own help, and says nothing of the others
+    for c in ["edit", "diff", "note", "config", "setup", "hook", "pr"] {
+        let help = h.ok(&[c, "--help"]);
+        assert!(help.lines().filter(|l| l.starts_with("  kelp ")).all(|l| l.starts_with(&format!("  kelp {c}"))) && !help.is_empty(), "{help}");
+    }
+    assert!(h.fails(&["edit", "a", "b"]).contains("one file at a time"));
 }

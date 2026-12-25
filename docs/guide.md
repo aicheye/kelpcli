@@ -23,7 +23,9 @@ name, then press `enter`. While you type in the editor, use `ctrl+p` instead.
 |---|---|
 | `kelp` | this folder, on your changes if there are any |
 | `kelp src` | a folder |
-| `kelp src/app.rs` | one file, to edit |
+| `kelp src/app.rs` | one file, to edit; a new name is made when you save |
+| `kelp edit` | an untitled file; saving asks for its name |
+| `kelp +12 src/app.rs` | one file, on line 12 |
 | `kelp main` | the changes since a branch or commit |
 
 These work everywhere:
@@ -166,6 +168,19 @@ Start typing: there are no modes to learn.
 | `esc`, then `x` | close the file |
 
 After `esc`, kelp's other keys work here too. Press `enter` to type again.
+
+### Default editor
+
+Add these to your shell's settings, such as `~/.zshrc`:
+
+```sh
+export EDITOR=kelp       # git and other programs open files in kelp
+alias edit='kelp edit'   # edit notes.md, or edit for an untitled file
+```
+
+`ctrl+q` quits. With unsaved text, it asks whether to save first.
+
+### Change marks
 
 **Bars beside the lines:** green is added, yellow is changed, and a red foot
 means lines below were removed. The scrollbar shows the same for the whole file.

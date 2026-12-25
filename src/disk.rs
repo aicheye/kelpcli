@@ -13,6 +13,14 @@ pub fn home() -> Option<PathBuf> {
     env_path("HOME")
 }
 
+/// A typed path. Only a ~ in front is the home folder: names can hold one.
+pub fn from_tilde(text: &str) -> PathBuf {
+    match (text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')), home()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(text),
+    }
+}
+
 /// $XDG_CONFIG_HOME, or ~/.config
 pub fn config_home() -> Option<PathBuf> {
     env_path("XDG_CONFIG_HOME").or_else(|| Some(home()?.join(".config")))

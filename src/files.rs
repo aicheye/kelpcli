@@ -369,7 +369,7 @@ impl App {
                 let made = matches!(u, Undo::Made(..));
                 let what = u.revert()?;
                 // the file open in the editor went to the trash with it
-                if made && self.editor.as_ref().is_some_and(|e| !e.path.exists()) {
+                if made && self.editor.as_ref().is_some_and(|e| !e.untitled && !e.path.exists()) {
                     self.editor = None;
                 }
                 self.toast(what, false);
@@ -437,11 +437,7 @@ impl App {
                 }
             }
             InputKind::GoTo => {
-                // only a ~ in front is the home folder: names can hold one
-                let p = match (text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')), crate::disk::home()) {
-                    (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
-                    _ => std::path::PathBuf::from(text),
-                };
+                let p = crate::disk::from_tilde(text);
                 if p.is_dir() {
                     self.browse.cd(p);
                 } else if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {

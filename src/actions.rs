@@ -127,6 +127,8 @@ pub enum Act {
     /// read the open file again, dropping unsaved edits
     ReloadFile,
     SaveThen(Box<Act>),
+    /// gives an untitled file this name, then runs the action, if any
+    SaveAs(std::path::PathBuf, Option<Box<Act>>),
     DiscardThen(Box<Act>),
     CloseEditor,
     GoToLine,
@@ -351,7 +353,7 @@ pub fn worktree_path(branch: &str) -> Result<String> {
     Ok(p.to_string_lossy().into_owned())
 }
 
-fn tilde(p: &str) -> String {
+pub fn tilde(p: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     match p.strip_prefix(&home) {
         Some(r) if !home.is_empty() => format!("~{r}"),
@@ -465,12 +467,12 @@ impl App {
                 return Ok(());
             }
             Act::EditFile(path, line) => {
-                let other = self.editor.as_ref().is_some_and(|e| e.path != path && e.dirty());
+                let other = self.editor.as_ref().is_some_and(|e| (e.untitled || e.path != path) && e.dirty());
                 if other && !confirmed {
                     self.ask_save(Act::EditFile(path, line));
                     return Ok(());
                 }
-                if self.editor.as_ref().is_none_or(|e| e.path != path) {
+                if self.editor.as_ref().is_none_or(|e| e.untitled || e.path != path) {
                     let e = crate::edit::Editor::open(path)?;
                     if e.latin1 {
                         self.toast(format!("{} is not UTF-8: read as Latin-1, and saved the same way", e.name()), false);
@@ -486,6 +488,10 @@ impl App {
                 }
                 return Ok(());
             }
+            Act::Save if self.editor.as_ref().is_some_and(|e| e.untitled) => {
+                self.start_input(InputKind::SaveAs { next: None }, String::new());
+                return Ok(());
+            }
             Act::Save => {
                 // another program wrote the file since it was read here
                 if !confirmed && self.editor.as_ref().is_some_and(|e| e.dirty() && e.changed_on_disk() && e.path.exists()) {
@@ -498,6 +504,23 @@ impl App {
                     self.toast(format!("Saved {name}"), false);
                 }
                 return Ok(());
+            }
+            Act::SaveThen(next) if self.editor.as_ref().is_some_and(|e| e.untitled) => {
+                self.start_input(InputKind::SaveAs { next: Some(next) }, String::new());
+                return Ok(());
+            }
+            Act::SaveAs(path, next) => {
+                if path.exists() && !confirmed {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.ask(format!("{name} already exists. Replace what is in it?"), Act::SaveAs(path, next));
+                    return Ok(());
+                }
+                if let Some(e) = self.editor.as_mut() {
+                    e.save_as(path)?;
+                    let name = e.name();
+                    self.toast(format!("Saved {name}"), false);
+                }
+                return next.map_or(Ok(()), |a| self.run_act(*a, true));
             }
             Act::SaveThen(next) => {
                 if !confirmed && self.editor.as_ref().is_some_and(|e| e.dirty() && e.changed_on_disk() && e.path.exists()) {

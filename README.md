@@ -35,6 +35,10 @@ Press `?` for every key, or use the mouse.
 | update | the command in step 2 again |
 | uninstall | `kelp setup --remove`, then `cargo uninstall kelpcli` |
 
+Without Rust, download a binary from the
+[latest release](https://github.com/aicheye/kelpcli/releases/latest), unpack it,
+and move `kelp` to a folder on your `PATH`.
+
 If your shell cannot find `kelp`, add `~/.cargo/bin` to your `PATH`. Some previews
 need [other programs](docs/guide.md#files).
 
@@ -54,6 +58,9 @@ undo it with `ctrl+z`.
 ## Edit
 
 `e` opens the file, ready to type. Bars mark the lines that changed.
+
+From the shell, `kelp notes.md` edits one file, and `kelp edit` starts an untitled
+one. To make kelp [your default editor](docs/guide.md#default-editor), set `EDITOR=kelp`.
 
 ![The editor, with bars beside added and changed lines](docs/editor.png)
 
@@ -101,6 +108,7 @@ To release, add the version to `CHANGELOG.md`, then push a signed tag that match
 the version in `Cargo.toml`, such as `git tag -s v0.1.0 -m v0.1.0`.
 GitHub then builds the binaries into a draft release, with the changelog as its text.
 Publishing that draft also publishes the crate to crates.io, unless it is a pre-release.
+The README there leaves out this section.
 
 ## More
 

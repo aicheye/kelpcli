@@ -35,8 +35,15 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A program run in the repository, without the settings of whoever runs the tests.
+fn command(program: &str, home: &std::path::Path) -> Command {
+    let mut c = Command::new(program);
+    c.current_dir(home.join("repo")).env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1");
+    c
+}
+
 fn git(home: &std::path::Path, args: &[&str]) -> String {
-    let o = Command::new("git").current_dir(home.join("repo")).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1").args(args).output().unwrap();
+    let o = command("git", home).args(args).output().unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -346,7 +353,7 @@ fn a_checkpoint_is_restored_and_the_restore_undone() {
     write(&d, "a.txt", "mine\n");
     write(&d, "untracked.txt", "mine too\n");
     // the hook that an agent runs at a prompt
-    let mut hook = Command::new(env!("CARGO_BIN_EXE_kelp")).args(["hook", "prompt"]).env("HOME", &d).current_dir(d.join("repo")).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let mut hook = command(env!("CARGO_BIN_EXE_kelp"), &d).args(["hook", "prompt"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
     let input = format!("{{\"session_id\":\"s\",\"cwd\":{:?},\"prompt\":\"break things\"}}", d.join("repo"));
     hook.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     assert!(hook.wait().unwrap().success());
@@ -383,7 +390,7 @@ fn a_conflict_is_marked_resolved_and_the_merge_finished() {
     git(&d, &["checkout", "-q", "main"]);
     write(&d, "a.txt", "ours\n");
     commit(&d);
-    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    let _ = command("git", &d).args(["merge", "-q", "other"]).output().unwrap();
     let mut w = Window::open(d, &["diff"], &[]);
     w.see("Merging, 1 conflict");
     write(&w.dir, "a.txt", "both\n");
@@ -479,7 +486,7 @@ fn undo_in_a_merge_keeps_the_merge() {
     git(&d, &["checkout", "-q", "main"]);
     write(&d, "a.txt", "ours\n");
     commit(&d);
-    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    let _ = command("git", &d).args(["merge", "-q", "other"]).output().unwrap();
     let mut w = Window::open(d, &["diff"], &[]);
     w.see("Merging, 1 conflict");
     write(&w.dir, "a.txt", "both\n");
@@ -572,7 +579,8 @@ fn a_hunk_leaves_the_mode_alone_and_ssh_does_not_ask_in_the_window() {
     w.see("this hunk");
     w.press("\r");
     w.wait("discarded hunk", |_| std::fs::read_to_string(&file).unwrap() == text("one", "TWO"));
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    // git keeps the executable bits; the write bits follow the umask
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o111, 0o111);
     w.press("P");
     w.see("run git fetch once in a terminal");
     assert!(!w.text().contains("passphrase?"));
@@ -727,7 +735,7 @@ fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
     write(&d, "a.txt", "ours\n");
     git(&d, &["rm", "-q", "gone.txt"]);
     commit(&d);
-    let _ = Command::new("git").current_dir(d.join("repo")).env("HOME", &d).args(["merge", "-q", "other"]).output().unwrap();
+    let _ = command("git", &d).args(["merge", "-q", "other"]).output().unwrap();
     write(&d, "a.txt", "ours and theirs\n");
     let mut w = Window::open(d, &[], &[]);
     w.see("Merging, 2 conflicts");
@@ -768,4 +776,77 @@ fn conflicts_are_resolved_from_the_editor_and_when_one_side_deleted_the_file() {
     w.wait("closed question", |w| !w.text().contains("Continue without"));
     assert!(w.dir.join("repo/.git/MERGE_HEAD").exists());
     w.quit();
+}
+
+#[test]
+fn an_untitled_file_gets_its_name_when_it_is_saved() {
+    let d = scratch("untitled");
+    write(&d, "taken.txt", "old\n");
+    // a file with the stand-in name is not the one being edited
+    write(&d, "untitled", "not this\n");
+    commit(&d);
+    write(&d, "taken.txt", "changed\n");
+    let read = |w: &Window, name: &str| std::fs::read_to_string(w.dir.join("repo").join(name)).unwrap_or_default();
+    let mut w = Window::open(d, &["edit"], &[]);
+    w.see("untitled: ctrl+s names it");
+    assert!(!w.text().contains("not this"));
+    w.press("hello");
+    w.see("hello");
+    w.press("\x13");
+    w.see("Save as");
+    // a name that is taken asks first, and no leaves both as they were
+    w.press("taken.txt\r");
+    w.see("already exists");
+    w.press("\x1b");
+    w.wait("end of the question", |w| !w.text().contains("already exists"));
+    assert_eq!(read(&w, "taken.txt"), "changed\n");
+    w.press("\x13");
+    w.see("Save as");
+    w.press("new/note.txt\r");
+    w.see("Saved note.txt");
+    assert_eq!(read(&w, "new/note.txt"), "hello\n");
+    // it has its name now, so saving again does not ask
+    w.press(" again\x13");
+    w.wait("the second save", |w| read(w, "new/note.txt") == "hello again\n");
+    assert_eq!(read(&w, "untitled"), "not this\n");
+    w.press("\x1b");
+    std::thread::sleep(Duration::from_millis(200));
+    w.quit();
+}
+
+#[test]
+fn quitting_an_untitled_file_offers_to_save_it() {
+    let d = scratch("untitled-quit");
+    let mut w = Window::open(d, &["edit"], &[]);
+    w.see("untitled: ctrl+s names it");
+    w.press("kept\x11");
+    w.see("Save changes to untitled?");
+    w.press("\r");
+    w.see("Save as");
+    w.press("kept.txt\r");
+    w.wait("the end", |w| w.dir.join("repo/kept.txt").exists());
+    let start = Instant::now();
+    while w.child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still open:\n{}", w.text());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(w.dir.join("repo/kept.txt")).unwrap(), "kept\n");
+}
+
+#[test]
+fn edit_takes_a_line_and_a_name_that_is_a_branch() {
+    let d = scratch("edit-line");
+    write(&d, "a.txt", &(1..=90).map(|n| format!("row {n}\n")).collect::<String>());
+    commit(&d);
+    let w = Window::open(d, &["+60,3", "a.txt"], &[]);
+    w.see("row 60");
+    w.press("X\x13");
+    w.wait("the edit on line 60", |w| std::fs::read_to_string(w.dir.join("repo/a.txt")).unwrap().contains("\nroXw 60\n"));
+    let d = scratch("edit-branch");
+    write(&d, "a.txt", "one\n");
+    commit(&d);
+    let w = Window::open(d, &["edit", "main"], &[]);
+    w.see("repo/main");
+    w.press("text\x13");
+    w.wait("the file main", |w| w.dir.join("repo/main").exists());
 }

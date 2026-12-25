@@ -76,7 +76,10 @@ pub fn change_marks(base: &[String], new: &[String]) -> (Vec<u8>, [usize; 3]) {
 }
 
 pub struct Editor {
+    /// for an untitled file: the folder its name will count from, and "untitled"
     pub path: PathBuf,
+    /// it has no name yet, so saving asks for one
+    pub untitled: bool,
     /// keys type text. After esc they are commands, as on the other tabs
     pub typing: bool,
     pub ta: TextArea<'static>,
@@ -220,6 +223,15 @@ impl Editor {
     pub fn open(path: PathBuf) -> Result<Self> {
         // a file that does not exist yet opens empty and is made on save
         let bytes = if path.exists() { std::fs::read(&path)? } else { vec![] };
+        Self::with(path, bytes, false)
+    }
+
+    /// An empty file without a name. A file called "untitled" in `dir` is not read.
+    pub fn untitled(dir: &std::path::Path) -> Self {
+        Self::with(dir.join("untitled"), vec![], true).expect("no bytes are not a binary file")
+    }
+
+    fn with(path: PathBuf, bytes: Vec<u8>, untitled: bool) -> Result<Self> {
         if bytes.contains(&0) {
             anyhow::bail!("{} is a binary file", path.display());
         }
@@ -237,6 +249,7 @@ impl Editor {
         Ok(Editor {
             typing: true,
             path: path.clone(),
+            untitled,
             ta,
             saved,
             crlf,
@@ -245,11 +258,11 @@ impl Editor {
             top: 0,
             left: 0,
             colours: Default::default(),
-            base: git_base(&path),
+            base: if untitled { None } else { git_base(&path) },
             mark: vec![],
             marked: vec![],
             delta: None,
-            mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            mtime: if untitled { None } else { std::fs::metadata(&path).and_then(|m| m.modified()).ok() },
             warned: None,
             gone: false,
             area: Rect::default(),
@@ -383,10 +396,23 @@ impl Editor {
         Ok(())
     }
 
+    /// Gives an untitled file its name and saves it. When that fails it stays untitled.
+    pub fn save_as(&mut self, path: PathBuf) -> Result<()> {
+        let before = std::mem::replace(&mut self.path, path);
+        if let Err(e) = self.save() {
+            self.path = before;
+            return Err(e);
+        }
+        self.untitled = false;
+        // the name says what the syntax is
+        self.colours = Default::default();
+        Ok(())
+    }
+
     /// Whether another program wrote or removed the file since it was
     /// read or saved here.
     pub fn changed_on_disk(&self) -> bool {
-        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime
+        !self.untitled && std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.mtime
     }
 
     /// Reads the file again, dropping unsaved edits. The cursor stays.
@@ -403,6 +429,9 @@ impl Editor {
     /// Follows a change another program made to the file. Without unsaved
     /// edits the file is read again; with them the text here stays.
     pub fn disk_change(&mut self) -> Disk {
+        if self.untitled {
+            return Disk::Same;
+        }
         let now = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if now == self.mtime {
             return Disk::Same;
@@ -424,9 +453,14 @@ impl Editor {
     }
 
     pub fn goto_line(&mut self, line: usize) {
+        self.goto_place(line, 1);
+    }
+
+    /// Goes to a line and column, both counted from 1.
+    pub fn goto_place(&mut self, line: usize, col: usize) {
         self.more.clear();
         self.ta.cancel_selection();
-        jump(&mut self.ta, (line.saturating_sub(1), 0));
+        jump(&mut self.ta, (line.saturating_sub(1), col.saturating_sub(1)));
         let h = self.area.height.max(1) as usize;
         self.top = self.ta.cursor().0.saturating_sub(h / 3);
     }
@@ -887,6 +921,9 @@ impl Editor {
             return Ok(false);
         }
         use std::io::Write;
+        if self.untitled {
+            anyhow::bail!("Save the file first: ctrl+s");
+        }
         let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) else { anyhow::bail!("No file to blame") };
         let mut git = crate::git::cmd()
             .arg("-C")
