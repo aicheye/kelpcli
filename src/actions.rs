@@ -501,7 +501,8 @@ impl App {
                 if let Some(e) = self.editor.as_mut() {
                     e.save()?;
                     let name = e.name();
-                    self.toast(format!("Saved {name}"), false);
+                    let later = if e.real.is_some() { "; sudoedit updates the real file when you quit" } else { "" };
+                    self.toast(format!("Saved {name}{later}"), false);
                 }
                 return Ok(());
             }

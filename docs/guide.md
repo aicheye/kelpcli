@@ -180,6 +180,9 @@ alias edit='kelp edit'   # edit notes.md, or edit for an untitled file
 
 `ctrl+q` quits. With unsaved text, it asks whether to save first.
 
+`sudoedit` opens a temporary copy of a file. On Linux, kelp shows the real path.
+The real file changes when you quit, not when you save.
+
 ### Change marks
 
 **Bars beside the lines:** green is added, yellow is changed, and a red foot

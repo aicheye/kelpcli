@@ -21,6 +21,7 @@ mod preview;
 mod read;
 mod settings;
 mod style;
+mod sudo;
 mod syntax;
 mod undo;
 
@@ -1284,7 +1285,7 @@ impl App {
             View::Files => tilde(self.browse.cwd.display().to_string()),
             View::Changes if !self.in_git => tilde(self.browse.cwd.display().to_string()),
             View::Changes => tilde(st.root.clone()),
-            View::Edit => self.editor.as_ref().map(|e| if e.untitled { "untitled: ctrl+s names it".into() } else { tilde(e.path.display().to_string()) }).unwrap_or_default(),
+            View::Edit => self.editor.as_ref().map(|e| if e.untitled { "untitled: ctrl+s names it".into() } else { tilde(e.shown().display().to_string()) }).unwrap_or_default(),
         };
         let mut spans = vec![Span::styled(path, Style::new().fg(style::changed()))];
         if self.in_git {
@@ -2109,6 +2110,7 @@ fn main() -> Result<()> {
         Some("pr") => return pr::run(&args[1..]),
         _ => {}
     }
+    sudo::init();
     // `kelp <folder>` browses it; `kelp diff ...` or a ref shows changes
     let mut start = std::env::current_dir()?;
     let mut view = None;

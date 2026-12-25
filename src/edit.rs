@@ -78,6 +78,8 @@ pub fn change_marks(base: &[String], new: &[String]) -> (Vec<u8>, [usize; 3]) {
 pub struct Editor {
     /// for an untitled file: the folder its name will count from, and "untitled"
     pub path: PathBuf,
+    /// The file sudoedit made `path` as a copy of.
+    pub real: Option<PathBuf>,
     /// it has no name yet, so saving asks for one
     pub untitled: bool,
     /// keys type text. After esc they are commands, as on the other tabs
@@ -249,6 +251,7 @@ impl Editor {
         Ok(Editor {
             typing: true,
             path: path.clone(),
+            real: if untitled { None } else { crate::sudo::original(&path) },
             untitled,
             ta,
             saved,
@@ -368,7 +371,12 @@ impl Editor {
     }
 
     pub fn name(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        self.shown().file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// The path to show: under sudoedit the real file, not the copy being edited.
+    pub fn shown(&self) -> &std::path::Path {
+        self.real.as_ref().unwrap_or(&self.path)
     }
 
     pub fn dirty(&self) -> bool {
@@ -1011,7 +1019,7 @@ impl Editor {
         } else if ccol >= self.left + w.max(1) {
             self.left = ccol + 1 - w.max(1);
         }
-        self.colours.update(hl, &self.path.to_string_lossy(), self.ta.lines(), self.top + h);
+        self.colours.update(hl, &self.real.as_ref().unwrap_or(&self.path).to_string_lossy(), self.ta.lines(), self.top + h);
         self.marks();
         let sel = self.ta.selection_range();
         let pattern = self.ta.search_pattern().cloned();
